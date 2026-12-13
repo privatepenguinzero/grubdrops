@@ -60,10 +60,11 @@ func (e *env) createList(tok, name string, games ...map[string]string) string {
 }
 
 type accountCountsJSON struct {
-	ID        string  `json:"id"`
-	ListID    *string `json:"list_id"`
-	GameCount int     `json:"game_count"`
-	SkipCount int     `json:"skip_count"`
+	ID         string  `json:"id"`
+	ListID     *string `json:"list_id"`
+	GameCount  int     `json:"game_count"`
+	SkipCount  int     `json:"skip_count"`
+	ExtraCount int     `json:"extra_count"`
 }
 
 func (e *env) accountCounts(id string) accountCountsJSON {
@@ -86,7 +87,7 @@ func TestAccountGames_SetAndRead(t *testing.T) {
 
 	resp, b := e.do("GET", "/api/accounts/"+id+"/games", "", nil)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.JSONEq(t, `{"list_id":null,"skip":[]}`, string(b))
+	assert.JSONEq(t, `{"list_id":null,"skip":[],"extra":[]}`, string(b))
 	assert.Equal(t, accountCountsJSON{ID: id, GameCount: 2}, e.accountCounts(id))
 
 	lid := e.createList(tok, "Alts", map[string]string{"id": "g3"}, map[string]string{"id": "g2"}, map[string]string{"id": "g1"})
@@ -94,23 +95,94 @@ func TestAccountGames_SetAndRead(t *testing.T) {
 	before := len(c.changedList())
 	resp, b = e.do("PUT", "/api/accounts/"+id+"/games", tok, map[string]any{"list_id": lid, "skip": []string{"g1", "g2", "nope"}})
 	require.Equal(t, http.StatusOK, resp.StatusCode, string(b))
-	assert.JSONEq(t, `{"list_id":"`+lid+`","skip":["g2","g1"]}`, string(b), "unknown skips dropped, list order")
+	assert.JSONEq(t, `{"list_id":"`+lid+`","skip":["g2","g1"],"extra":[]}`, string(b), "unknown skips dropped, list order")
 	assert.Equal(t, []string{id}, c.changedList()[before:], "the runner reloads")
 	assert.Equal(t, accountCountsJSON{ID: id, ListID: &lid, GameCount: 1, SkipCount: 2}, e.accountCounts(id))
 
 	_, b = e.do("GET", "/api/accounts/"+id+"/games", "", nil)
-	assert.JSONEq(t, `{"list_id":"`+lid+`","skip":["g2","g1"]}`, string(b))
+	assert.JSONEq(t, `{"list_id":"`+lid+`","skip":["g2","g1"],"extra":[]}`, string(b))
 
 	// Back to Shared: g3 is not on it, so its skip is dropped.
 	resp, b = e.do("PUT", "/api/accounts/"+id+"/games", tok, map[string]any{"list_id": nil, "skip": []string{"g3", "g2"}})
 	require.Equal(t, http.StatusOK, resp.StatusCode, string(b))
-	assert.JSONEq(t, `{"list_id":null,"skip":["g2"]}`, string(b))
+	assert.JSONEq(t, `{"list_id":null,"skip":["g2"],"extra":[]}`, string(b))
 	assert.Equal(t, accountCountsJSON{ID: id, GameCount: 1, SkipCount: 1}, e.accountCounts(id))
 
 	// Deleting the account removes its skips.
 	resp, _ = e.do("DELETE", "/api/accounts/"+id, tok, nil)
 	require.Equal(t, http.StatusNoContent, resp.StatusCode)
 	rows, err := e.s.d.Q.ListAllAccountSkips(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}
+
+func TestAccountGames_Extras(t *testing.T) {
+	e, c, _, id := gameListsEnv(t)
+	_, tok := e.session()
+	put := func(body map[string]any) (int, string) {
+		resp, b := e.do("PUT", "/api/accounts/"+id+"/games", tok, body)
+		return resp.StatusCode, string(b)
+	}
+
+	before := len(c.changedList())
+	// g3 is off the shared list; g1 is on it, so it is no extra to count.
+	code, b := put(map[string]any{"list_id": nil, "skip": []string{"g2"}, "extra": []map[string]string{{"id": "g3"}, {"id": "g1"}}})
+	require.Equal(t, http.StatusOK, code, b)
+	assert.JSONEq(t, `{"list_id":null,"skip":["g2"],"extra":[{"id":"g3","name":"Game g3"},{"id":"g1","name":"Game g1"}]}`, b)
+	assert.Equal(t, []string{id}, c.changedList()[before:], "the runner reloads")
+	assert.Equal(t, accountCountsJSON{ID: id, GameCount: 2, SkipCount: 1, ExtraCount: 1}, e.accountCounts(id))
+	_, got := e.do("GET", "/api/accounts/"+id+"/games", "", nil)
+	assert.JSONEq(t, b, string(got))
+
+	// A save without extra, like picking a list, keeps them.
+	lid := e.createList(tok, "Alts", map[string]string{"id": "g2"})
+	code, b = put(map[string]any{"list_id": lid, "skip": []string{}})
+	require.Equal(t, http.StatusOK, code, b)
+	assert.JSONEq(t, `{"list_id":"`+lid+`","skip":[],"extra":[{"id":"g3","name":"Game g3"},{"id":"g1","name":"Game g1"}]}`, b)
+
+	// Replace-all: an empty extra clears them.
+	code, b = put(map[string]any{"list_id": nil, "skip": []string{}, "extra": []map[string]string{}})
+	require.Equal(t, http.StatusOK, code, b)
+	assert.JSONEq(t, `{"list_id":null,"skip":[],"extra":[]}`, b)
+
+	// An extra given by name alone adds the game, and another account naming it reuses the row.
+	code, b = put(map[string]any{"list_id": nil, "skip": []string{}, "extra": []map[string]string{{"name": "Brand New Game"}}})
+	require.Equal(t, http.StatusOK, code, b)
+	var got1 accountGamesJSON
+	unmarshal(t, []byte(b), &got1)
+	require.Len(t, got1.Extra, 1)
+	newID := got1.Extra[0].ID
+	assert.NotEmpty(t, newID)
+	assert.Equal(t, "Brand New Game", got1.Extra[0].Name)
+	acct, err := e.s.d.Q.GetAccount(context.Background(), id)
+	require.NoError(t, err)
+	mined, err := e.s.d.Lists.Mined(context.Background(), acct)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"g1", "g2", newID}, gameIDsOf(mined), "mined after the list")
+
+	other := e.createAccount("kick", "Beta")
+	resp, b2 := e.do("PUT", "/api/accounts/"+other+"/games", tok, map[string]any{"list_id": nil, "skip": []string{}, "extra": []map[string]string{{"name": " brand  new game "}}})
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(b2))
+	var got2 accountGamesJSON
+	unmarshal(t, b2, &got2)
+	require.Len(t, got2.Extra, 1)
+	assert.Equal(t, newID, got2.Extra[0].ID, "same game row")
+	all, err := e.s.d.Q.ListAllGames(context.Background())
+	require.NoError(t, err)
+	n := 0
+	for _, g := range all {
+		if g.ID == newID {
+			n++
+		}
+	}
+	assert.Equal(t, 1, n)
+
+	// Deleting the accounts removes their extras.
+	for _, aid := range []string{id, other} {
+		resp, _ = e.do("DELETE", "/api/accounts/"+aid, tok, nil)
+		require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	}
+	rows, err := e.s.d.Q.ListAllAccountExtras(context.Background())
 	require.NoError(t, err)
 	assert.Empty(t, rows)
 }
@@ -123,9 +195,15 @@ func TestAccountGames_Rejects(t *testing.T) {
 	for i := range many {
 		many[i] = "g1"
 	}
+	tooManyExtras := make([]map[string]string, maxAccountExtras+1)
+	for i := range tooManyExtras {
+		tooManyExtras[i] = map[string]string{"id": "g1"}
+	}
 	for name, body := range map[string]map[string]any{
-		"unknown list":   {"list_id": "gl_missing", "skip": []string{}},
-		"too many skips": {"list_id": nil, "skip": many},
+		"unknown list":    {"list_id": "gl_missing", "skip": []string{}},
+		"too many skips":  {"list_id": nil, "skip": many},
+		"unknown extra":   {"list_id": nil, "skip": []string{}, "extra": []map[string]string{{"id": "g1"}, {"id": "nope"}}},
+		"too many extras": {"list_id": nil, "skip": []string{}, "extra": tooManyExtras},
 	} {
 		resp, _ := e.do("PUT", "/api/accounts/"+id+"/games", tok, body)
 		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, name)
@@ -136,4 +214,7 @@ func TestAccountGames_Rejects(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, a.ListID.Valid)
 	assert.Len(t, c.changedList(), before)
+	rows, err := e.s.d.Q.ListAllAccountExtras(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, rows, "a refused save stores nothing")
 }

@@ -21,6 +21,13 @@
 		})
 	);
 
+	const chan = $derived(act.note(a.id, 'chan'));
+	const watching = $derived(r?.state === 'watching' && r.channel ? r.channel : null);
+	let asking = $state(false);
+	$effect(() => {
+		if (!watching) asking = false;
+	});
+
 	let dlg = $state<HTMLDialogElement | null>(null);
 	let editing = $state(false);
 
@@ -51,8 +58,8 @@
 		<div class="lbl">
 			<b id="gl-{a.id}">{t('accounts.game_list')}<NewPill since="2.5" /><SaveMark mark={act.marks[fieldKey(a.id, 'list')]} /></b>
 			<small
-				>{tn('games.count_games', a.game_count)}{#if a.skip_count > 0}{' '}· {t('games.skips', { n: a.skip_count })}{/if} ·
-				<button type="button" class="lnk" onclick={edit}>{t('games.skip_games')}</button></small
+				>{tn('games.count_games', a.game_count)}{#if a.skip_count > 0}{' '}· {t('games.skips', { n: a.skip_count })}{/if}{#if a.extra_count > 0}{' '}· {t('games.extras', { n: a.extra_count })}{/if} ·
+				<button type="button" class="lnk" aria-label={t('accounts.games_title', { name: a.name })} onclick={edit}>{t('games.edit')}</button></small
 			>
 		</div>
 		<ListSelect
@@ -97,6 +104,35 @@
 			</button>
 		{/if}
 	</div>
+	{#if watching}
+		<div class="opt">
+			<div class="lbl">
+				<b>{t('accounts.channel')}<NewPill since="2.5" /></b>
+				{#if asking}
+					<small>{t('accounts.block_confirm', { channel: watching })}</small>
+				{:else}
+					<small>{watching}</small>
+				{/if}
+				{#if chan}<small class="note {chan.tone}" role={chan.tone === 'bad' ? 'alert' : 'status'}>{chan.text}</small>{/if}
+			</div>
+			<div class="acts">
+				{#if asking}
+					<button
+						type="button"
+						class="btn"
+						onclick={() => {
+							asking = false;
+							void act.blockChannel(a, watching);
+						}}>{t('accounts.block_yes')}</button
+					>
+					<button type="button" class="btn" onclick={() => (asking = false)}>{t('accounts.cancel')}</button>
+				{:else}
+					<button type="button" class="btn" disabled={chan?.tone === 'wait'} onclick={() => act.switchChannel(a)}>{t('accounts.switch_channel')}</button>
+					<button type="button" class="btn" onclick={() => (asking = true)}>{t('accounts.block_channel')}</button>
+				{/if}
+			</div>
+		</div>
+	{/if}
 </section>
 
 <dialog class="dlg" bind:this={dlg} aria-labelledby="ag-{a.id}" onclose={() => (editing = false)} onclick={(e) => e.target === dlg && dlg?.close()}>

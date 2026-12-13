@@ -39,6 +39,9 @@ func (s *server) routesAccounts(r chi.Router) {
 	r.Post("/accounts/{id}/restart", s.postAccountRestart)
 	r.Get("/accounts/{id}/games", s.getAccountGames)
 	r.Put("/accounts/{id}/games", s.putAccountGames)
+	r.Get("/accounts/{id}/blocked-channels", s.getBlockedChannels)
+	r.Post("/accounts/{id}/blocked-channels", s.postBlockedChannel)
+	r.Delete("/accounts/{id}/blocked-channels/{channel}", s.deleteBlockedChannel)
 	r.Get("/login/twitch/android", s.twitchAndroidURL)
 	r.Post("/login/twitch/android", s.twitchAndroidLogin)
 }
@@ -59,8 +62,9 @@ type accountJSON struct {
 	NeedsLogin   bool    `json:"needs_login"`
 	Enabled      bool    `json:"enabled"`     // false: paused, the runner idles
 	ListID       *string `json:"list_id"`     // the named list it mines, null = the shared list
-	GameCount    int     `json:"game_count"`  // games it mines: its list minus its skips
+	GameCount    int     `json:"game_count"`  // games it mines: its list minus its skips plus its extras
 	SkipCount    int     `json:"skip_count"`  // its skips that are on its list
+	ExtraCount   int     `json:"extra_count"` // its extra games that are not on its list
 	SkipSleep    bool    `json:"skip_sleep"`  // true: ignores the sleep window
 	PointsMode   string  `json:"points_mode"` // off, drops_points or points_only
 	// StreaksOverDrops true: a Twitch drop watch may leave for a Points
@@ -125,7 +129,7 @@ func (s *server) listAccounts(w http.ResponseWriter, r *http.Request) {
 			StreaksOverDrops: a.StreaksOverDrops != 0,
 		}
 		if c, ok := counts[a.ID]; ok {
-			item.GameCount, item.SkipCount = c.Games, c.Skips
+			item.GameCount, item.SkipCount, item.ExtraCount = c.Games, c.Skips, c.Extras
 		}
 		if res, ok := authcheck.Load(ctx, s.d.Q, a.ID); ok {
 			item.Auth = &accountAuthJSON{OK: res.OK, Detail: res.Msg, CheckedAt: checkedAt(res.CheckedAt)}
@@ -405,6 +409,67 @@ func (s *server) setAccountPointsMode(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// getBlockedChannels lists the account's blocked channels, sorted. The
+// runner never picks one for a campaign watch.
+func (s *server) getBlockedChannels(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if _, ok := s.account(w, r, id); !ok {
+		return
+	}
+	list, err := s.d.Q.ListBlockedChannels(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	if list == nil {
+		list = []string{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+// postBlockedChannel blocks a channel for the account. A watch on it
+// switches away at once.
+func (s *server) postBlockedChannel(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Channel string `json:"channel"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	body.Channel = strings.TrimSpace(body.Channel)
+	if body.Channel == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	if _, ok := s.account(w, r, id); !ok {
+		return
+	}
+	if err := s.d.Q.AddBlockedChannel(r.Context(), gen.AddBlockedChannelParams{
+		AccountID: id, Channel: body.Channel, CreatedAt: time.Now().Unix(),
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	s.accountSettingsChanged(id)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *server) deleteBlockedChannel(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if _, ok := s.account(w, r, id); !ok {
+		return
+	}
+	if err := s.d.Q.RemoveBlockedChannel(r.Context(), gen.RemoveBlockedChannelParams{
+		AccountID: id, Channel: chi.URLParam(r, "channel"),
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	s.accountSettingsChanged(id)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if _, ok := s.account(w, r, id); !ok {
@@ -437,10 +502,12 @@ func (s *server) account(w http.ResponseWriter, r *http.Request, id string) (gen
 }
 
 // accountGamesJSON is the list an account mines, null for the shared list,
-// and the game ids on it the account skips.
+// the game ids on it the account skips, and its extra games in rank order. A
+// request names an extra by id, or by name alone as a list's games do.
 type accountGamesJSON struct {
-	ListID *string  `json:"list_id"`
-	Skip   []string `json:"skip"`
+	ListID *string        `json:"list_id"`
+	Skip   []string       `json:"skip"`
+	Extra  []listGameJSON `json:"extra"`
 }
 
 // listIDPtr is a nullable list id as JSON: nil for the shared list.
@@ -465,15 +532,33 @@ func (s *server) getAccountGames(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	writeJSON(w, http.StatusOK, accountGamesJSON{ListID: listIDPtr(a.ListID), Skip: skip})
+	extra, err := s.d.Lists.Extras(r.Context(), a.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	writeJSON(w, http.StatusOK, accountGamesJSON{ListID: listIDPtr(a.ListID), Skip: skip, Extra: extraView(extra)})
 }
 
-// maxAccountSkips caps one account's skips.
-const maxAccountSkips = 100
+// extraView is games as list game JSON; never nil.
+func extraView(games []store.ChosenGame) []listGameJSON {
+	out := make([]listGameJSON, 0, len(games))
+	for _, g := range games {
+		out = append(out, listGameJSON{ID: g.ID, Name: g.Name})
+	}
+	return out
+}
+
+// maxAccountSkips caps one account's skips; maxAccountExtras its extra games.
+const (
+	maxAccountSkips  = 100
+	maxAccountExtras = 100
+)
 
 // putAccountGames puts the account on a named list, or the shared list for
 // a null list_id, and replaces its skips. Skips of games not on that list are
-// dropped. The runner rebuilds with the new games.
+// dropped. A missing extra keeps its extra games, a given one replaces them; an
+// extra with an unknown id is refused, one with only a name finds or adds the game. The runner rebuilds with the new games.
 func (s *server) putAccountGames(w http.ResponseWriter, r *http.Request) {
 	if s.d.Lists == nil {
 		writeErr(w, http.StatusServiceUnavailable, "unavailable")
@@ -487,15 +572,21 @@ func (s *server) putAccountGames(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if len(in.Skip) > maxAccountSkips {
+	if len(in.Skip) > maxAccountSkips || len(in.Extra) > maxAccountExtras {
 		writeErr(w, http.StatusBadRequest, "bad_request")
 		return
+	}
+	var extra []string // nil: keep the account's extras
+	if in.Extra != nil {
+		if extra, ok = s.resolveListGames(r.Context(), w, in.Extra); !ok {
+			return
+		}
 	}
 	var listID sql.NullString
 	if in.ListID != nil {
 		listID = sql.NullString{String: *in.ListID, Valid: true}
 	}
-	kept, err := s.d.Lists.SetAccount(r.Context(), a.ID, listID, in.Skip)
+	kept, err := s.d.Lists.SetAccount(r.Context(), a.ID, listID, in.Skip, extra)
 	if errors.Is(err, store.ErrNoList) {
 		writeErr(w, http.StatusBadRequest, "bad_request")
 		return
@@ -504,11 +595,16 @@ func (s *server) putAccountGames(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
 	}
+	saved, err := s.d.Lists.Extras(r.Context(), a.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal")
+		return
+	}
 	s.accountChanged(a.ID)
 	if s.d.Hub != nil {
 		s.d.Hub.Publish(Event{Name: EventAccounts, Data: struct{}{}})
 	}
-	writeJSON(w, http.StatusOK, accountGamesJSON{ListID: listIDPtr(listID), Skip: kept})
+	writeJSON(w, http.StatusOK, accountGamesJSON{ListID: listIDPtr(listID), Skip: kept, Extra: extraView(saved)})
 }
 
 // postAccountCheckLogin runs the account's auth probe now and returns the result.
@@ -612,6 +708,9 @@ func (s *server) purgeAccount(ctx context.Context, id string) error {
 		return err
 	}
 	if err := qtx.ClearAccountSkips(ctx, id); err != nil {
+		return err
+	}
+	if err := qtx.ClearAccountExtras(ctx, id); err != nil {
 		return err
 	}
 	if err := qtx.ClearAccountGames(ctx, id); err != nil {

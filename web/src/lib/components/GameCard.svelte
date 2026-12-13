@@ -1,6 +1,8 @@
 <script lang="ts">
+	import AccountLink from '$lib/components/AccountLink.svelte';
 	import { etaShort, formatInt, untilShort } from '$lib/format';
 	import { cardCampaign, foldRows, waitBadge, waitLine, type AccountRow, type GameCard } from '$lib/home';
+	import { api } from '$lib/app';
 	import { t, tn } from '$lib/i18n/index.svelte';
 	import { foldQueue } from '$lib/upnext';
 	import { scanStamp } from '$lib/scan';
@@ -125,11 +127,17 @@
 				{#each list as r (r.runner.account_id)}
 					{@const c = r.runner.current}
 					<div class="acct">
-						<div class="who"><PlatformMark platform={r.runner.platform} /><b>{r.runner.account_name}</b></div>
+						<div class="who"><AccountLink id={r.runner.account_id} name={r.runner.account_name}><PlatformMark platform={r.runner.platform} /><b>{r.runner.account_name}</b></AccountLink></div>
 						{#if c}
 							<div class="drop">
 								<div class="l">
-									<span>{c.benefit_name}{#if r.runner.channel} <span class="ch">· {r.runner.channel}</span>{/if}</span>
+									<span>{c.benefit_name}{#if r.runner.channel} <span class="ch">· {r.runner.channel}</span>{#if r.runner.state === 'watching'}<button
+											type="button"
+											class="sw-ch"
+											title={t('accounts.switch_channel')}
+											aria-label={t('accounts.switch_channel')}
+											onclick={() => api.switchChannel(r.runner.account_id).catch(() => {})}><Icon name="refresh" size={12} /></button
+										>{/if}{/if}</span>
 									<span>{Math.floor(c.minutes)}/{c.required_minutes}</span>
 								</div>
 								<div class="bar"><i style:width={pct(r)}></i></div>
@@ -404,6 +412,19 @@
 		margin-left: 4px;
 		color: var(--t3);
 		font-size: 12px;
+	}
+	.sw-ch {
+		margin-left: 4px;
+		padding: 0;
+		border: 0;
+		background: none;
+		color: var(--t3);
+		line-height: 0;
+		vertical-align: middle;
+		cursor: pointer;
+	}
+	.sw-ch:hover {
+		color: var(--text);
 	}
 	.foot {
 		margin-top: auto;

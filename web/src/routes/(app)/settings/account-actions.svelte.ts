@@ -1,3 +1,4 @@
+import { getContext } from 'svelte';
 import { api } from '$lib/app';
 import { ApiError } from '$lib/api/client';
 import type { Account, PointsMode } from '$lib/api/types';
@@ -18,10 +19,18 @@ function errMsg(e: unknown, fallback: string): string {
 	return e instanceof ApiError && e.body.message ? e.body.message : fallback;
 }
 
+export const ACTIONS_KEY = 'account-actions';
+
+/** The app's AccountActions, set by the app layout. */
+export function getAccountActions(): AccountActions {
+	return getContext<AccountActions>(ACTIONS_KEY);
+}
+
 /**
- * Settings > Accounts state shared by the rows, their ⋯ menus and the detail
- * drawer. Every action calls the API; the server decides whether the runner
- * restarts, and the live store's events carry the result back.
+ * Account drawer state, one per app: Settings > Accounts rows, their ⋯ menus
+ * and the drawer the layout mounts. Every action calls the API; the server
+ * decides whether the runner restarts, and the live store's events carry the
+ * result back.
  */
 export class AccountActions {
 	/** Account whose drawer is open. */
@@ -38,6 +47,10 @@ export class AccountActions {
 	marks = $state<Record<string, Mark>>({});
 	/** Result lines, keyed `${id}:${kind}` with a NoteKind or a Field. */
 	notes = $state<Record<string, Note>>({});
+	/** Blocked channels per account, loaded when its Mining panel opens. */
+	blocked = $state<Record<string, string[]>>({});
+	/** A sign-in flow in the drawer is creating or saving. */
+	busy = $state(false);
 
 	private live: LiveStore;
 
@@ -264,6 +277,51 @@ export class AccountActions {
 		);
 		if (ok) this.flash(k, { tone: 'ok', text: t('accounts.mine_now_ok', { game: next.game, drop: next.benefit_name }) });
 		else this.notes[k] = { tone: 'bad', text: t(why) };
+	}
+
+	async loadBlocked(a: Account): Promise<void> {
+		try {
+			this.blocked[a.id] = await api.blockedChannels(a.id);
+		} catch {
+			// The list stays hidden; the next open tries again.
+		}
+	}
+
+	async switchChannel(a: Account): Promise<void> {
+		const k = `${a.id}:chan`;
+		if (this.notes[k]?.tone === 'wait') return;
+		this.notes[k] = { tone: 'wait', text: t('accounts.mine_starting') };
+		try {
+			await api.switchChannel(a.id);
+			delete this.notes[k];
+		} catch (e) {
+			this.notes[k] = { tone: 'bad', text: errMsg(e, t('accounts.switch_failed')) };
+		}
+	}
+
+	/** Blocks channel; a failure shows on the Channel row (chan) or the Blocked channels row (blk). True once saved. */
+	async blockChannel(a: Account, channel: string, kind: 'chan' | 'blk' = 'chan'): Promise<boolean> {
+		const k = `${a.id}:${kind}`;
+		try {
+			await api.blockChannel(a.id, channel);
+			delete this.notes[k];
+			await this.loadBlocked(a);
+			return true;
+		} catch (e) {
+			this.notes[k] = { tone: 'bad', text: errMsg(e, t('accounts.block_failed')) };
+			return false;
+		}
+	}
+
+	async unblockChannel(a: Account, channel: string): Promise<void> {
+		const k = `${a.id}:blk`;
+		try {
+			await api.unblockChannel(a.id, channel);
+			delete this.notes[k];
+			await this.loadBlocked(a);
+		} catch (e) {
+			this.notes[k] = { tone: 'bad', text: errMsg(e, t('accounts.unblock_failed')) };
+		}
 	}
 
 	async remove(a: Account): Promise<void> {

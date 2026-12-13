@@ -75,6 +75,13 @@ export interface Api {
 	setOrder(accountId: string, benefitIds: string[]): Promise<void>;
 	resetOrder(accountId: string): Promise<void>;
 	mineNow(accountId: string): Promise<{ benefit_id: string }>;
+	/** Drops the watched channel for another of the same campaign; 409 not_running unless watching a campaign. */
+	switchChannel(accountId: string): Promise<void>;
+	/** The account's blocked channels, lowercase. A campaign watch never picks one. */
+	blockedChannels(accountId: string): Promise<string[]>;
+	/** A watch on the channel switches away at once. */
+	blockChannel(accountId: string, channel: string): Promise<void>;
+	unblockChannel(accountId: string, channel: string): Promise<void>;
 	games(): Promise<GamesResp>;
 	addGame(name: string): Promise<Game>;
 	scanGames(): Promise<void>;
@@ -150,8 +157,8 @@ export interface Api {
 	restartAccount(id: string): Promise<void>;
 	/** The account's list and skips. */
 	accountGames(id: string): Promise<AccountGames>;
-	/** listId null: the Shared list. Skips not on that list are dropped by the server. */
-	setAccountGames(id: string, listId: string | null, skip: string[]): Promise<AccountGames>;
+	/** listId null: the Shared list. Skips not on that list are dropped by the server. extra replaces the extra games; leave it out to keep them. */
+	setAccountGames(id: string, listId: string | null, skip: string[], extra?: ListGame[]): Promise<AccountGames>;
 	/** Named lists, oldest first; the Shared list is games(). */
 	lists(): Promise<GameList[]>;
 	/** A game with an empty id is added by name. 409 name_taken when the name is in use. */
@@ -274,6 +281,11 @@ export function createClient(opts: ClientOpts): Api {
 			send('PUT', `/api/runners/${enc(id)}/order`, { benefit_ids: benefitIds }) as Promise<void>,
 		resetOrder: (id) => send('DELETE', `/api/runners/${enc(id)}/order`) as Promise<void>,
 		mineNow: (id) => post(`/api/runners/${enc(id)}/mine-now`),
+		switchChannel: (id) => post(`/api/runners/${enc(id)}/switch-channel`),
+		blockedChannels: (id) => get(`/api/accounts/${enc(id)}/blocked-channels`),
+		blockChannel: (id, channel) => post(`/api/accounts/${enc(id)}/blocked-channels`, { channel }),
+		unblockChannel: (id, channel) =>
+			send('DELETE', `/api/accounts/${enc(id)}/blocked-channels/${enc(channel)}`) as Promise<void>,
 		games: () => get('/api/games'),
 		addGame: (name) => post('/api/games', { name }),
 		scanGames: () => post('/api/games/scan'),
@@ -338,8 +350,8 @@ export function createClient(opts: ClientOpts): Api {
 		checkLogin: (id) => post(`/api/accounts/${enc(id)}/check-login`),
 		restartAccount: (id) => post(`/api/accounts/${enc(id)}/restart`),
 		accountGames: (id) => get(`/api/accounts/${enc(id)}/games`),
-		setAccountGames: (id, listId, skip) =>
-			send('PUT', `/api/accounts/${enc(id)}/games`, { list_id: listId, skip }) as Promise<AccountGames>,
+		setAccountGames: (id, listId, skip, extra) =>
+			send('PUT', `/api/accounts/${enc(id)}/games`, { list_id: listId, skip, extra }) as Promise<AccountGames>,
 		lists: async () => (await get<{ lists: GameList[] }>('/api/lists')).lists,
 		createList: (name, games) => post('/api/lists', listBody(name, games)),
 		updateList: (id, name, games) => send('PUT', `/api/lists/${enc(id)}`, listBody(name, games)) as Promise<GameList>,

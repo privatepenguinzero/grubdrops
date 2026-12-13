@@ -1,4 +1,5 @@
 <script lang="ts">
+	import AccountLink from '$lib/components/AccountLink.svelte';
 	import { onDestroy, untrack } from 'svelte';
 	import { api } from '$lib/app';
 	import type { Claim, ClaimsQuery, ClaimsResp } from '$lib/api/types';
@@ -21,6 +22,7 @@
 		pageCount,
 		pageQuery,
 		pageRange,
+		gameOptions,
 		PAGE_SIZES,
 		progressGroups,
 		progressRows,
@@ -272,7 +274,7 @@
 				{#each groups as g (g.runner.account_id)}
 					<div class="panel">
 						<div class="pg-h">
-							<span class="pg-acct"><PlatformMark platform={g.runner.platform} size="sm" /><span>{g.runner.account_name}</span></span>
+							<span class="pg-acct"><AccountLink id={g.runner.account_id} name={g.runner.account_name}><PlatformMark platform={g.runner.platform} size="sm" /><span>{g.runner.account_name}</span></AccountLink></span>
 							<span class="pg-st" class:on={!!g.current}>{groupLine(g)}</span>
 						</div>
 						{#each g.rows as p (p.target.benefit_id)}
@@ -331,15 +333,13 @@
 					bind:value={search}
 					oninput={onSearch}
 				/>
-				<div class="fgroup" role="group" aria-label={t('inventory.filter_game')}>
+				<label class="fgroup">
 					<span>{t('inventory.filter_game')}</span>
-					<button type="button" class="chip" class:on={game === ''} aria-pressed={game === ''} onclick={() => pick('game', '')}
-						>{t('inventory.all')}</button
-					>
-					{#each games as g (g)}
-						<button type="button" class="chip" class:on={game === g} aria-pressed={game === g} onclick={() => pick('game', g)}>{g}</button>
-					{/each}
-				</div>
+					<select class="sel" value={game} onchange={(e) => pick('game', e.currentTarget.value)}>
+						<option value="">{t('inventory.all')}</option>
+						{#each gameOptions(games, game) as g (g)}<option value={g}>{g}</option>{/each}
+					</select>
+				</label>
 				<div class="fgroup" role="group" aria-label={t('inventory.filter_account')}>
 					<span>{t('inventory.filter_account')}</span>
 					<button type="button" class="chip" class:on={account === ''} aria-pressed={account === ''} onclick={() => pick('account', '')}
@@ -384,7 +384,7 @@
 							{#if removed(c)}
 								<span class="gone">{t('inventory.removed_account')}</span>
 							{:else}
-								<span class="acct">{#if pf}<PlatformMark platform={pf} size="sm" />{/if}{c.account_name}</span>
+								<span class="acct"><AccountLink id={c.account_id} name={c.account_name}>{#if pf}<PlatformMark platform={pf} size="sm" />{/if}{c.account_name}</AccountLink></span>
 							{/if}
 						</span>
 						<span class="tm">{claimStamp(c.claimed_at, now, prefs.zone, prefs.fmt)}</span>
@@ -586,7 +586,7 @@
 		font-size: 13px;
 		font-weight: 500;
 	}
-	.pg-acct > span:last-child {
+	.pg-acct span:last-child {
 		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -726,6 +726,24 @@
 		letter-spacing: 0.06em;
 		font-weight: 600;
 		margin-right: 4px;
+	}
+	.sel {
+		height: 28px;
+		max-width: 220px;
+		padding: 0 26px 0 8px;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		background: var(--surface-2)
+			url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a3acb7' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E")
+			no-repeat right 7px center / 13px;
+		appearance: none;
+		text-overflow: ellipsis;
+		color: var(--text);
+		font: 12px var(--font);
+	}
+	.sel:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
 	}
 	.chip {
 		display: inline-flex;

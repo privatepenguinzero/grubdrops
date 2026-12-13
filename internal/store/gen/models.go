@@ -27,6 +27,12 @@ type Account struct {
 	StreaksOverDrops int64          `json:"streaks_over_drops"`
 }
 
+type AccountBlockedChannel struct {
+	AccountID string `json:"account_id"`
+	Channel   string `json:"channel"`
+	CreatedAt int64  `json:"created_at"`
+}
+
 type AccountCampaignLink struct {
 	AccountID  string `json:"account_id"`
 	CampaignID string `json:"campaign_id"`
@@ -39,6 +45,12 @@ type AccountCampaignLink struct {
 type AccountChannel struct {
 	AccountID string `json:"account_id"`
 	Channel   string `json:"channel"`
+	Rank      int64  `json:"rank"`
+}
+
+type AccountExtra struct {
+	AccountID string `json:"account_id"`
+	GameID    string `json:"game_id"`
 	Rank      int64  `json:"rank"`
 }
 
