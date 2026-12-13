@@ -40,11 +40,11 @@ UPDATE accounts SET custom_name = ?, updated_at = ? WHERE id = ?;
 -- name: SetAccountSortOrder :exec
 UPDATE accounts SET sort_order = ? WHERE id = ?;
 
--- name: SetAccountOwnGames :exec
-UPDATE accounts SET own_games = ?, updated_at = ? WHERE id = ?;
-
 -- name: SetAccountSkipSleep :exec
 UPDATE accounts SET skip_sleep = ?, updated_at = ? WHERE id = ?;
+
+-- name: SetAccountStreaksOverDrops :exec
+UPDATE accounts SET streaks_over_drops = ?, updated_at = ? WHERE id = ?;
 
 -- name: SetAccountPointsMode :exec
 UPDATE accounts SET points_mode = ?, updated_at = ? WHERE id = ?;

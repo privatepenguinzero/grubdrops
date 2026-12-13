@@ -390,3 +390,31 @@ func TestAccounts_Restart(t *testing.T) {
 	assert.Equal(t, 404, resp.StatusCode)
 	assert.Len(t, c.changedList(), before+1)
 }
+
+// A new Kick account starts on Drops + points, as Kick accounts ran before
+// they had a points mode; a new Twitch account keeps the off default.
+func TestAccounts_CreateKickPointsMode(t *testing.T) {
+	e, _ := accountsEnv(t)
+	tw := e.createAccount("twitch", "")
+	k := e.createAccount("kick", "")
+	a, err := e.s.d.Q.GetAccount(context.Background(), tw)
+	require.NoError(t, err)
+	assert.Equal(t, "off", a.PointsMode)
+	a, err = e.s.d.Q.GetAccount(context.Background(), k)
+	require.NoError(t, err)
+	assert.Equal(t, "drops_points", a.PointsMode)
+}
+
+// The points mode is part of the insert, so a created account never exists on
+// a different mode first.
+func TestAccounts_CreateSetsPointsModeInInsert(t *testing.T) {
+	e, _ := accountsEnv(t)
+	tid := e.createAccount("twitch", "T")
+	kid := e.createAccount("kick", "K")
+	ta, err := e.s.d.Q.GetAccount(context.Background(), tid)
+	require.NoError(t, err)
+	assert.Equal(t, "off", ta.PointsMode)
+	ka, err := e.s.d.Q.GetAccount(context.Background(), kid)
+	require.NoError(t, err)
+	assert.Equal(t, "drops_points", ka.PointsMode)
+}

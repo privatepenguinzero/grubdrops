@@ -31,11 +31,16 @@ func (r *Runner) forceChannels() []string {
 	return r.cfg.ForceChannels()
 }
 
-// liveForce returns the first live channel of logins, in order. A lookup
-// error counts as not live. A channel whose watch failed to start within
-// recheckInterval is passed over without a lookup.
+// liveForce returns the first live channel of logins, in order, or with
+// watch streaks on the first live one still owed its streak watch
+// (streak.go: Twitch's list, else the timer). A lookup error counts as not
+// live. A channel whose watch failed to start within recheckInterval is
+// passed over without a lookup. One pass: without streaks it stops at the
+// first live channel.
 func (r *Runner) liveForce(ctx context.Context, logins []string) (string, platform.Stream, bool) {
+	streak := r.streakOn()
 	now := time.Now()
+	first, firstS, found := "", platform.Stream{}, false
 	for _, login := range logins {
 		if login == "" {
 			continue
@@ -52,11 +57,20 @@ func (r *Runner) liveForce(ctx context.Context, logins []string) (string, platfo
 				"account", r.cfg.AccountID, "channel", login, "err", err)
 			continue
 		}
-		if live {
+		if !live {
+			continue
+		}
+		if !streak {
 			return login, s, true
 		}
+		if r.streakPending(ctx, login, s) {
+			return login, s, true
+		}
+		if !found {
+			first, firstS, found = login, s, true
+		}
 	}
-	return "", platform.Stream{}, false
+	return first, firstS, found
 }
 
 // startForce watches the first live channel of logins whose watch starts.
@@ -118,6 +132,7 @@ func (r *Runner) beginForce(ctx context.Context, login string, s platform.Stream
 	if err != nil {
 		return fmt.Errorf("start force watch: %w", err)
 	}
+	streak := r.streakOn() && r.streakPending(ctx, login, s)
 	slog.Info("runner force watching", "kind", "state", "account", r.cfg.AccountID, "channel", login)
 	now := time.Now()
 	r.mu.Lock()
@@ -132,13 +147,23 @@ func (r *Runner) beginForce(ctx context.Context, login string, s platform.Stream
 	r.tickN = 0
 	r.lastBeatAt = time.Time{}
 	r.forceCheckAt = now
+	r.streakKey = ""
+	r.streakOverDrop = false
+	if streak {
+		r.streakKey = streakKey(login, s)
+	}
 	r.mu.Unlock()
+	if streak {
+		slog.Info("runner watching a new broadcast for its watch streak", "kind", "state",
+			"account", r.cfg.AccountID, "channel", login, "for", streakWatchFor.String())
+	}
 	if cs, ok := r.cfg.Backend.(platform.ChannelSubscriber); ok && s.ChannelID != "" {
 		cs.SubscribeChannel(r.cfg.AccountID, s.ChannelID)
 	}
 	r.startPoints(ctx, s.Channel)
 	r.startRaids(ctx, s.ChannelID)
 	r.setState(ctx, StateForceWatching)
+	r.startExtra(ctx, login)
 	return nil
 }
 
@@ -236,7 +261,7 @@ func (r *Runner) forceTick(ctx context.Context) error {
 	login := r.channel
 	// Stamped before the call so beacons start TickInterval apart.
 	r.lastBeatAt = time.Now()
-	due := time.Since(r.forceCheckAt) >= recheckInterval
+	due := time.Since(r.forceCheckAt) >= recheckInterval || r.streakDueLocked(time.Now())
 	r.mu.Unlock()
 
 	if err := r.beat(ctx, handle); err != nil {
@@ -253,11 +278,18 @@ func (r *Runner) forceTick(ctx context.Context) error {
 // forceRecheck rescans the plan, then the force list. A queued drop with a
 // live eligible stream ends the force watch. Otherwise the runner moves to
 // the best live force channel, or sleeps when none is live. A points-only
-// account skips the plan: no drop ever ends its force watch.
+// account skips the plan: no drop ever ends its force watch. A streak watch
+// that left a drop (Streaks over drops) skips both: overDropRecheck.
 func (r *Runner) forceRecheck(ctx context.Context, login string) error {
+	byTwitch := r.streakServedByTwitch(ctx, login)
 	r.mu.Lock()
 	r.forceCheckAt = time.Now()
+	streaking := r.streakServeLocked(r.forceCheckAt, byTwitch)
+	overDrop := r.streakOverDrop
 	r.mu.Unlock()
+	if overDrop {
+		return r.overDropRecheck(ctx, login, streaking)
+	}
 	if r.pointsOnly() {
 		r.dropPlan()
 	} else if len(r.cfg.Games) > 0 {
@@ -286,6 +318,16 @@ func (r *Runner) forceRecheck(ctx context.Context, login string) error {
 		r.setState(ctx, StatePicking)
 		return nil
 	}
+	if streaking && r.streakOn() {
+		// A streak watch keeps its channel until served, unless it ended.
+		if cur, live, err := r.cfg.ForceLookup(ctx, login); err == nil && live {
+			r.mu.Lock()
+			r.viewers = cur.ViewerCount
+			r.mu.Unlock()
+			r.changed()
+			return nil
+		}
+	}
 	next, s, ok := r.liveForce(ctx, logins)
 	switch {
 	case !ok:
@@ -300,6 +342,7 @@ func (r *Runner) forceRecheck(ctx context.Context, login string) error {
 		r.stopWatch(ctx)
 		return r.forceFrom(ctx, logins, next, s)
 	default:
+		r.syncExtra(ctx)
 		slog.Debug("runner force channel still live", "kind", "discovery",
 			"account", r.cfg.AccountID, "channel", login, "viewers", s.ViewerCount)
 		r.mu.Lock()

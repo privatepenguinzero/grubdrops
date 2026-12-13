@@ -46,16 +46,21 @@ func (s *server) forceLive(platform, login string) *bool {
 	return s.d.ForceLive(platform, login)
 }
 
-// forceWatchers maps "platform/channel" to the IDs of accounts force
-// watching it now, in snapshot order.
+// forceWatchers maps "platform/channel" to the IDs of accounts watching it
+// now, in snapshot order: a Points watch, or a drop watch that landed on the
+// channel (it earns the channel's points too).
 func forceWatchers(snaps []runner.Snapshot) map[string][]string {
 	out := map[string][]string{}
 	for _, sn := range snaps {
-		if sn.State != runner.StateForceWatching || sn.Channel == "" {
+		if (sn.State != runner.StateForceWatching && sn.State != runner.StateWatching) || sn.Channel == "" {
 			continue
 		}
 		k := sn.Platform + "/" + sn.Channel
 		out[k] = append(out[k], sn.AccountID)
+		if sn.State == runner.StateForceWatching && sn.ExtraChannel != "" {
+			k := sn.Platform + "/" + sn.ExtraChannel
+			out[k] = append(out[k], sn.AccountID)
+		}
 	}
 	return out
 }
@@ -163,7 +168,7 @@ type forceOverviewJSON struct {
 	Live  []forceLiveLineJSON `json:"live"`
 	More  int                 `json:"more"`
 	Total int                 `json:"total"`
-	// Points sums every cached Twitch balance on every channel; nil when
+	// Points sums every cached Twitch and Kick balance on every channel; nil when
 	// none is known. PointsRead is its read state, see pointsSum, and
 	// PointsAt the newest successful read.
 	Points     *int64  `json:"points"`

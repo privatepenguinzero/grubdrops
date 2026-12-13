@@ -334,7 +334,7 @@ func TestOverview_NextScanAt(t *testing.T) {
 	assert.Nil(t, e.overview()["status"].(map[string]any)["next_scan_at"])
 }
 
-// The Home Points watch tile carries the cached Twitch points: a sum per
+// The Home Points watch tile carries the cached Twitch and Kick points: a sum per
 // live row and a total over every channel, each with a read state.
 func TestOverview_ForceWatchPoints(t *testing.T) {
 	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
@@ -342,6 +342,8 @@ func TestOverview_ForceWatchPoints(t *testing.T) {
 		d.ForceLive = stubLive(map[string]*bool{"twitch/one": boolPtr(true), "kick/kchan": boolPtr(true)})
 	})
 	ctx := context.Background()
+	_, err := e.db.ExecContext(ctx, `UPDATE accounts SET points_mode = 'drops_points' WHERE id = 'b2'`)
+	require.NoError(t, err)
 	e.setForce([]store.ForceChannel{
 		{Platform: "twitch", Channel: "one", Accounts: []string{"a1", "c3"}},
 		{Platform: "kick", Channel: "kchan", Accounts: []string{"b2"}},
@@ -357,7 +359,7 @@ func TestOverview_ForceWatchPoints(t *testing.T) {
 	// nothing cached and does not count. The Kick row has no balance.
 	assert.JSONEq(t, `{"live":[
 		{"platform":"twitch","channel":"one","watchers":[],"balance":null,"read":"pending"},
-		{"platform":"kick","channel":"kchan","watchers":[],"balance":null,"read":"none"}
+		{"platform":"kick","channel":"kchan","watchers":[],"balance":null,"read":"pending"}
 	],"more":0,"total":3,"points":null,"points_read":"pending","points_at":null}`, force())
 
 	// Read: a row sums its accounts, a1's last balance included; the total
@@ -367,7 +369,7 @@ func TestOverview_ForceWatchPoints(t *testing.T) {
 	require.NoError(t, pb.RecordOK(ctx, "c3", "two", 40, now.Add(-10*time.Minute)))
 	assert.JSONEq(t, `{"live":[
 		{"platform":"twitch","channel":"one","watchers":[],"balance":1500,"read":"ok"},
-		{"platform":"kick","channel":"kchan","watchers":[],"balance":null,"read":"none"}
+		{"platform":"kick","channel":"kchan","watchers":[],"balance":null,"read":"pending"}
 	],"more":0,"total":3,"points":1540,"points_read":"ok","points_at":"2026-11-01T11:50:00Z"}`, force())
 
 	// The newest read failed on every channel: failed, last good values stay.
@@ -375,19 +377,19 @@ func TestOverview_ForceWatchPoints(t *testing.T) {
 	require.NoError(t, pb.RecordErr(ctx, "c3", "two", store.PointsErrFailed, 1, now.Add(-time.Minute)))
 	assert.JSONEq(t, `{"live":[
 		{"platform":"twitch","channel":"one","watchers":[],"balance":1500,"read":"failed"},
-		{"platform":"kick","channel":"kchan","watchers":[],"balance":null,"read":"none"}
+		{"platform":"kick","channel":"kchan","watchers":[],"balance":null,"read":"pending"}
 	],"more":0,"total":3,"points":1540,"points_read":"failed","points_at":"2026-11-01T11:50:00Z"}`, force())
 
 	// One channel reads again: the total is ok, row one still failed.
 	require.NoError(t, pb.RecordOK(ctx, "c3", "two", 55, now))
 	assert.JSONEq(t, `{"live":[
 		{"platform":"twitch","channel":"one","watchers":[],"balance":1500,"read":"failed"},
-		{"platform":"kick","channel":"kchan","watchers":[],"balance":null,"read":"none"}
+		{"platform":"kick","channel":"kchan","watchers":[],"balance":null,"read":"pending"}
 	],"more":0,"total":3,"points":1555,"points_read":"ok","points_at":"2026-11-01T12:00:00Z"}`, force())
 
-	// Kick channels only: no points at all.
+	// Kick channels only: a Kick balance not read yet.
 	e.setForce([]store.ForceChannel{{Platform: "kick", Channel: "kchan", Accounts: []string{"b2"}}})
 	assert.JSONEq(t, `{"live":[
-		{"platform":"kick","channel":"kchan","watchers":[],"balance":null,"read":"none"}
-	],"more":0,"total":1,"points":null,"points_read":"none","points_at":null}`, force())
+		{"platform":"kick","channel":"kchan","watchers":[],"balance":null,"read":"pending"}
+	],"more":0,"total":1,"points":null,"points_read":"pending","points_at":null}`, force())
 }

@@ -1,7 +1,6 @@
 import type {
 	Account,
 	AccountAuth,
-	AccountGame,
 	AccountGames,
 	AndroidLogin,
 	ApiErrorBody,
@@ -12,14 +11,17 @@ import type {
 	DeviceStart,
 	DeviceStatus,
 	DiscoverResp,
+	HiddenGame,
 	ForceChannel,
 	ForceChannelPut,
+	GameList,
 	GamesResp,
 	Game,
 	Health,
 	LinkRecheck,
 	NeedsLinkDrop,
 	NeedsLinkGroupRef,
+	ListGame,
 	NotificationsResp,
 	Overview,
 	Platform,
@@ -81,8 +83,12 @@ export interface Api {
 	/** applies_in_s: seconds until the miner applies the order. */
 	setGames(ids: string[]): Promise<{ applies_in_s: number }>;
 	searchGames(q: string): Promise<SearchHit[]>;
+	/** A pasted category link's game, added to no list; id is "" when the game is new. */
+	resolveLink(link: string): Promise<ListGame>;
 	/** refresh bypasses the server cache, at most once a minute. */
 	discover(refresh?: boolean): Promise<DiscoverResp>;
+	/** Hides a game from Discover on every device, or with hidden false shows it again. */
+	setDiscoverHidden(g: HiddenGame, hidden: boolean): Promise<void>;
 	claims(q: ClaimsQuery): Promise<ClaimsResp>;
 	/** Every drop of one campaign with each account's state; 404 when unknown. */
 	campaign(platform: Platform, id: string): Promise<CampaignDetail>;
@@ -100,6 +106,8 @@ export interface Api {
 	setAccountEnabled(id: string, enabled: boolean): Promise<void>;
 	/** on: the account keeps mining through the sleep window. */
 	setSkipSleep(id: string, on: boolean): Promise<void>;
+	/** on: a Twitch drop watch may leave for an owed watch streak, then come back. */
+	setStreaksOverDrops(id: string, on: boolean): Promise<void>;
 	/** off also stops the account's Force watch; its channel assignments stay. */
 	setPointsMode(id: string, mode: PointsMode): Promise<void>;
 	/** Force watch channels with each account's cached channel-points balance. */
@@ -140,9 +148,18 @@ export interface Api {
 	checkLogin(id: string): Promise<AccountAuth>;
 	/** Rebuilds the account's runner. */
 	restartAccount(id: string): Promise<void>;
+	/** The account's list and skips. */
 	accountGames(id: string): Promise<AccountGames>;
-	/** games null keeps the stored list. */
-	setAccountGames(id: string, own: boolean, games: AccountGame[] | null): Promise<AccountGames>;
+	/** listId null: the Shared list. Skips not on that list are dropped by the server. */
+	setAccountGames(id: string, listId: string | null, skip: string[]): Promise<AccountGames>;
+	/** Named lists, oldest first; the Shared list is games(). */
+	lists(): Promise<GameList[]>;
+	/** A game with an empty id is added by name. 409 name_taken when the name is in use. */
+	createList(name: string, games: ListGame[]): Promise<GameList>;
+	/** Replaces the name and games; array order is the rank. */
+	updateList(id: string, name: string, games: ListGame[]): Promise<GameList>;
+	/** Its accounts go back to the Shared list. */
+	deleteList(id: string): Promise<void>;
 	/** A consistent copy of the database, as a file to save. */
 	snapshot(): Promise<{ blob: Blob; name: string }>;
 	health(filter: 'all' | 'problems' | 'claims'): Promise<Health>;
@@ -236,6 +253,8 @@ export function createClient(opts: ClientOpts): Api {
 	const get = <T>(path: string) => send('GET', path) as Promise<T>;
 	const post = <T>(path: string, body?: unknown) => send('POST', path, body) as Promise<T>;
 	const enc = encodeURIComponent;
+	// A game without an id goes by name only.
+	const listBody = (name: string, games: ListGame[]) => ({ name, games: games.map((g) => (g.id ? { id: g.id, name: g.name } : { name: g.name })) });
 
 	return {
 		async session() {
@@ -261,7 +280,10 @@ export function createClient(opts: ClientOpts): Api {
 		scan: (platform) => post('/api/scan', platform ? { platform } : undefined),
 		setGames: (ids) => send('PUT', '/api/games', { ids }) as Promise<{ applies_in_s: number }>,
 		searchGames: (q) => get(`/api/games/search?q=${enc(q)}`),
+		resolveLink: (link) => get(`/api/games/resolve?link=${enc(link)}`),
 		discover: (refresh) => (refresh ? post('/api/discover/refresh') : get('/api/discover')),
+		setDiscoverHidden: (g, hidden) =>
+			post(hidden ? '/api/discover/hide' : '/api/discover/unhide', { key: g.key, name: g.name }),
 		claims(q) {
 			const p = new URLSearchParams();
 			if (q.game) p.set('game', q.game);
@@ -288,6 +310,8 @@ export function createClient(opts: ClientOpts): Api {
 			send('PUT', `/api/accounts/${enc(id)}/enabled`, { enabled }) as Promise<void>,
 		setSkipSleep: (id, on) =>
 			send('PUT', `/api/accounts/${enc(id)}/skip-sleep`, { skip_sleep: on }) as Promise<void>,
+		setStreaksOverDrops: (id, on) =>
+			send('PUT', `/api/accounts/${enc(id)}/streaks-over-drops`, { streaks_over_drops: on }) as Promise<void>,
 		setPointsMode: (id, mode) =>
 			send('PUT', `/api/accounts/${enc(id)}/points-mode`, { points_mode: mode }) as Promise<void>,
 		points: () => get('/api/points'),
@@ -314,8 +338,12 @@ export function createClient(opts: ClientOpts): Api {
 		checkLogin: (id) => post(`/api/accounts/${enc(id)}/check-login`),
 		restartAccount: (id) => post(`/api/accounts/${enc(id)}/restart`),
 		accountGames: (id) => get(`/api/accounts/${enc(id)}/games`),
-		setAccountGames: (id, own, games) =>
-			send('PUT', `/api/accounts/${enc(id)}/games`, games === null ? { own } : { own, games }) as Promise<AccountGames>,
+		setAccountGames: (id, listId, skip) =>
+			send('PUT', `/api/accounts/${enc(id)}/games`, { list_id: listId, skip }) as Promise<AccountGames>,
+		lists: async () => (await get<{ lists: GameList[] }>('/api/lists')).lists,
+		createList: (name, games) => post('/api/lists', listBody(name, games)),
+		updateList: (id, name, games) => send('PUT', `/api/lists/${enc(id)}`, listBody(name, games)) as Promise<GameList>,
+		deleteList: (id) => send('DELETE', `/api/lists/${enc(id)}`) as Promise<void>,
 		settings: () => get('/api/settings'),
 		saveSettings: (p, keepalive = false) => send('PUT', '/api/settings', p, true, false, keepalive) as Promise<Settings>,
 		notifyTest: (target) => post(`/api/settings/notify-test${target ? `?target=${target}` : ''}`),

@@ -9,21 +9,22 @@ import (
 )
 
 type Account struct {
-	ID              string         `json:"id"`
-	Platform        string         `json:"platform"`
-	DisplayName     string         `json:"display_name"`
-	Status          string         `json:"status"`
-	WebhookUrl      sql.NullString `json:"webhook_url"`
-	FingerprintJson string         `json:"fingerprint_json"`
-	Enabled         int64          `json:"enabled"`
-	CreatedAt       int64          `json:"created_at"`
-	UpdatedAt       int64          `json:"updated_at"`
-	AvatarUrl       string         `json:"avatar_url"`
-	CustomName      string         `json:"custom_name"`
-	SortOrder       int64          `json:"sort_order"`
-	OwnGames        int64          `json:"own_games"`
-	SkipSleep       int64          `json:"skip_sleep"`
-	PointsMode      string         `json:"points_mode"`
+	ID               string         `json:"id"`
+	Platform         string         `json:"platform"`
+	DisplayName      string         `json:"display_name"`
+	Status           string         `json:"status"`
+	WebhookUrl       sql.NullString `json:"webhook_url"`
+	FingerprintJson  string         `json:"fingerprint_json"`
+	Enabled          int64          `json:"enabled"`
+	CreatedAt        int64          `json:"created_at"`
+	UpdatedAt        int64          `json:"updated_at"`
+	AvatarUrl        string         `json:"avatar_url"`
+	CustomName       string         `json:"custom_name"`
+	SortOrder        int64          `json:"sort_order"`
+	SkipSleep        int64          `json:"skip_sleep"`
+	PointsMode       string         `json:"points_mode"`
+	ListID           sql.NullString `json:"list_id"`
+	StreaksOverDrops int64          `json:"streaks_over_drops"`
 }
 
 type AccountCampaignLink struct {
@@ -59,6 +60,11 @@ type AccountScan struct {
 	ScannedAt    int64  `json:"scanned_at"`
 	ReconciledAt int64  `json:"reconciled_at"`
 	Error        string `json:"error"`
+}
+
+type AccountSkip struct {
+	AccountID string `json:"account_id"`
+	GameID    string `json:"game_id"`
 }
 
 type Admin struct {
@@ -160,6 +166,18 @@ type Game struct {
 	Priority     int64  `json:"priority"`
 	TwitchGameID string `json:"twitch_game_id"`
 	TwitchName   string `json:"twitch_name"`
+}
+
+type GameList struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type GameListGame struct {
+	ListID string `json:"list_id"`
+	GameID string `json:"game_id"`
+	Rank   int64  `json:"rank"`
 }
 
 type GlobalGame struct {

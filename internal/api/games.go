@@ -49,19 +49,25 @@ type gameJSON struct {
 	Slug string `json:"slug"`
 	// TwitchName is Twitch's name for the game, "" until known. Twitch
 	// campaigns can name a renamed game this way.
-	TwitchName string             `json:"twitch_name"`
-	Priority   int                `json:"priority"`
-	BoxArtURL  string             `json:"box_art_url"`
-	State      string             `json:"state"`
-	Campaigns  []gameCampaignJSON `json:"campaigns"`
-	NeedsLink  []needsLinkJSON    `json:"needs_link"`
+	TwitchName string `json:"twitch_name"`
+	Priority   int    `json:"priority"`
+	BoxArtURL  string `json:"box_art_url"`
+	State      string `json:"state"`
+	// OpensAt is when the next repeat day opens on an enabled account,
+	// set only in state next_day; null when the platform gave no time.
+	OpensAt   *string            `json:"opens_at"`
+	Campaigns []gameCampaignJSON `json:"campaigns"`
+	NeedsLink []needsLinkJSON    `json:"needs_link"`
 	// PausedHolders lists the paused accounts with a drop of the game left
 	// to mine, in account order.
 	PausedHolders []pausedHolderJSON `json:"paused_holders"`
 }
 
 type gamesJSON struct {
-	Games      []gameJSON `json:"games"`
+	Games []gameJSON `json:"games"`
+	// Listed are the games off the Shared list that a named list some
+	// account mines holds, by name. Their Priority is 0.
+	Listed     []gameJSON `json:"listed"`
 	LastScanAt *string    `json:"last_scan_at"`
 	NextScanAt *string    `json:"next_scan_at"`
 }
@@ -104,6 +110,7 @@ func (s *server) routesGames(r chi.Router) {
 	r.Post("/games", s.handleGamesAdd)
 	r.Put("/games", s.handleGamesReorder)
 	r.Get("/games/search", s.handleGamesSearch)
+	r.Get("/games/resolve", s.handleGameResolve)
 	r.Post("/games/scan", s.handleGamesScan)
 }
 
@@ -113,11 +120,26 @@ func (s *server) gamesChanged() {
 	}
 }
 
-// gamesView builds the chosen games in priority order with their live state.
+// gamesView builds the chosen games in priority order, then the games only
+// named lists hold, with their live state.
 func (s *server) gamesView(r *http.Request) (gamesJSON, error) {
 	chosen, err := s.d.Chosen.List(r.Context())
 	if err != nil {
 		return gamesJSON{}, err
+	}
+	shared := len(chosen)
+	inUse, err := s.d.Chosen.InUse(r.Context())
+	if err != nil {
+		return gamesJSON{}, err
+	}
+	onShared := make(map[string]bool, shared)
+	for _, c := range chosen {
+		onShared[c.ID] = true
+	}
+	for _, c := range inUse {
+		if !onShared[c.ID] {
+			chosen = append(chosen, c)
+		}
 	}
 	games := make([]plan.Game, len(chosen))
 	for i, c := range chosen {
@@ -156,14 +178,17 @@ func (s *server) gamesView(r *http.Request) (gamesJSON, error) {
 			}
 		}
 	}
-	out := gamesJSON{Games: make([]gameJSON, len(chosen))}
+	out := gamesJSON{Games: make([]gameJSON, 0, shared), Listed: make([]gameJSON, 0, len(chosen)-shared)}
 	var last time.Time
 	for i, c := range chosen {
 		g := gameJSON{
-			ID: c.ID, Name: c.Name, Slug: c.Slug, TwitchName: c.TwitchName, Priority: i + 1,
+			ID: c.ID, Name: c.Name, Slug: c.Slug, TwitchName: c.TwitchName,
 			BoxArtURL: boxArtURL(c.Name, c.TwitchGameID), State: "no_campaign",
 			Campaigns: []gameCampaignJSON{}, NeedsLink: []needsLinkJSON{},
 			PausedHolders: holders[i],
+		}
+		if i < shared {
+			g.Priority = i + 1
 		}
 		if i < len(statuses) {
 			if c.TwitchGameID == "" {
@@ -195,18 +220,30 @@ func (s *server) gamesView(r *http.Request) (gamesJSON, error) {
 		// enabled (or unknown) account's queue makes the game wait. A game
 		// only paused accounts hold reads paused: nothing mines it until one
 		// resumes.
+		var opens *time.Time
+		if i < len(statuses) {
+			opens = cooldownActive(statuses[i].Cooldowns, paused)
+		}
 		switch {
 		case mining[i]:
 			g.State = "mining"
 		case i < len(statuses) && queuedByActive(statuses[i].QueuedBy, paused):
 			g.State = "waiting"
+		case opens != nil:
+			// Every drop left waits on a repeat day's window.
+			g.State = "next_day"
+			g.OpensAt = rfc3339(*opens)
 		case len(g.PausedHolders) > 0:
 			g.State = "paused"
 		case len(g.Campaigns) > 0:
 			// Every drop is claimed or skipped on every account.
 			g.State = "done"
 		}
-		out.Games[i] = g
+		if i < shared {
+			out.Games = append(out.Games, g)
+		} else {
+			out.Listed = append(out.Listed, g)
+		}
 	}
 	out.LastScanAt = rfc3339(last)
 	out.NextScanAt = rfc3339(next)
@@ -221,6 +258,26 @@ func queuedByActive(ids []string, paused map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// cooldownActive returns the earliest open time of a repeat day on an
+// account not in paused (zero when none gave a time), or nil when no such
+// account waits on one.
+func cooldownActive(cs []collect.Cooldown, paused map[string]bool) *time.Time {
+	var out *time.Time
+	for _, c := range cs {
+		if paused[c.AccountID] {
+			continue
+		}
+		switch {
+		case out == nil:
+			u := c.Until
+			out = &u
+		case !c.Until.IsZero() && (out.IsZero() || c.Until.Before(*out)):
+			*out = c.Until
+		}
+	}
+	return out
 }
 
 // heldStates are the stored drop states with minutes left to mine or a

@@ -68,8 +68,8 @@ func TestDiscover_ShapeAndPartialFailure(t *testing.T) {
 		{ID: "t2", Platform: "twitch", Game: "Rust", GameID: "263490", Name: "Rust Drops", EndsAt: ends,
 			AccountLinked: true, AccountLinkURL: "https://example.com/linked",
 			Benefits: []platform.DropBenefit{
-				{Name: "Crate", ImageURL: "https://static-cdn.jtvnw.net/a.png", RequiredMinutes: 60},
-				{Name: "Crate", ImageURL: "https://static-cdn.jtvnw.net/a.png", RequiredMinutes: 60},
+				{Name: "Crate", ImageURL: "https://static-cdn.jtvnw.net/a.png", RequiredMinutes: 60, Type: platform.RewardBadge},
+				{Name: "Crate", ImageURL: "https://static-cdn.jtvnw.net/a.png", RequiredMinutes: 60, Type: platform.RewardBadge},
 			}},
 		{ID: "t1", Platform: "twitch", Game: "Apex Legends", Name: "Apex", AccountLinkURL: "https://example.com/link"},
 	}
@@ -97,7 +97,7 @@ func TestDiscover_ShapeAndPartialFailure(t *testing.T) {
 	assert.Equal(t, "https://static-cdn.jtvnw.net/ttv-boxart/263490_IGDB-144x192.jpg", rust.BoxArtURL, "id fallback")
 	require.NotNil(t, rust.EndsAt)
 	assert.Equal(t, "2099-01-02T03:04:05Z", *rust.EndsAt)
-	assert.Equal(t, []discoverRewardJSON{{Name: "Crate", ImageURL: "https://static-cdn.jtvnw.net/a.png", Minutes: 60}}, rust.Rewards, "duplicate rewards collapse")
+	assert.Equal(t, []discoverRewardJSON{{Name: "Crate", ImageURL: "https://static-cdn.jtvnw.net/a.png", Minutes: 60, Type: "badge"}}, rust.Rewards, "duplicate rewards collapse")
 }
 
 func discoverByID(t *testing.T, svc *discover.Service) map[string]discoverCampaignJSON {
@@ -195,6 +195,27 @@ func TestDiscover_KickRewardsProxiedAndLinkSafe(t *testing.T) {
 	assert.False(t, got.Campaigns[1].NeedsLink)
 }
 
+// Issue #118: rewards list shortest watch time first, untimed ones last,
+// whatever order the platform sends them in.
+func TestDiscover_RewardsShortestFirst(t *testing.T) {
+	svc := discover.New(discover.Source{Platform: "twitch", Timeout: time.Second, Fetch: fixed([]platform.Campaign{
+		{ID: "c1", Platform: "twitch", Game: "Marathon", Benefits: []platform.DropBenefit{
+			{Name: "A", RequiredMinutes: 180}, {Name: "Free", RequiredMinutes: 0}, {Name: "B", RequiredMinutes: 30},
+			{Name: "C", RequiredMinutes: 60}, {Name: "D", RequiredMinutes: 120},
+		}},
+	}, nil)})
+	e := newDiscoverEnv(t, svc)
+	_, b := e.do("GET", "/api/discover", "", nil)
+	var got discoverJSON
+	require.NoError(t, json.Unmarshal(b, &got))
+	require.Len(t, got.Campaigns, 1)
+	var names []string
+	for _, r := range got.Campaigns[0].Rewards {
+		names = append(names, r.Name)
+	}
+	assert.Equal(t, []string{"B", "C", "D", "A", "Free"}, names)
+}
+
 func TestDiscover_RefreshBypassesCacheAfterMinRefresh(t *testing.T) {
 	var n atomic.Int32
 	now := time.Unix(1000, 0)
@@ -283,4 +304,34 @@ func TestCampaignUpcoming_NoStartUsesStatus(t *testing.T) {
 	assert.True(t, campaignUpcoming(platform.Campaign{Status: "upcoming"}, now))
 	assert.False(t, campaignUpcoming(platform.Campaign{Status: "active"}, now))
 	assert.False(t, campaignUpcoming(platform.Campaign{Status: "upcoming", StartsAt: now.Add(-time.Second)}, now), "start passed")
+}
+
+func TestDiscover_HideAndUnhide(t *testing.T) {
+	svc := discover.New(discover.Source{Platform: "kick", Timeout: time.Second, Fetch: fixed(nil, nil)})
+	e := newDiscoverEnv(t, svc)
+	hidden := func() []store.HiddenGame {
+		t.Helper()
+		_, b := e.do("GET", "/api/discover", "", nil)
+		var got discoverJSON
+		require.NoError(t, json.Unmarshal(b, &got))
+		return got.Hidden
+	}
+	assert.Equal(t, []store.HiddenGame{}, hidden(), "none hidden yet, as an empty list")
+
+	resp, _ := e.do("POST", "/api/discover/hide", e.csrf, map[string]string{"key": "rust", "name": "Rust"})
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	resp, _ = e.do("POST", "/api/discover/hide", e.csrf, map[string]string{"key": "apex-legends", "name": "Apex Legends"})
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	assert.Equal(t, []store.HiddenGame{{Key: "apex-legends", Name: "Apex Legends"}, {Key: "rust", Name: "Rust"}}, hidden(), "A to Z")
+
+	resp, _ = e.do("POST", "/api/discover/unhide", e.csrf, map[string]string{"key": "rust"})
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	resp, _ = e.do("POST", "/api/discover/unhide", e.csrf, map[string]string{"key": "rust"})
+	require.Equal(t, http.StatusNoContent, resp.StatusCode, "unhiding twice is a no-op")
+	assert.Equal(t, []store.HiddenGame{{Key: "apex-legends", Name: "Apex Legends"}}, hidden())
+
+	resp, _ = e.do("POST", "/api/discover/hide", e.csrf, map[string]string{"key": " ", "name": "x"})
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "empty key")
+	resp, _ = e.do("POST", "/api/discover/hide", "", map[string]string{"key": "rust", "name": "Rust"})
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "csrf required")
 }

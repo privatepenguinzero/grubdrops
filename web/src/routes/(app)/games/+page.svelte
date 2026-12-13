@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
 	import { api } from '$lib/app';
-	import type { Game, SearchHit } from '$lib/api/types';
+	import type { Game, ListGame, SearchHit } from '$lib/api/types';
+	import { hasGame } from '$lib/account-games';
+	import { addToLists } from '$lib/add-to-lists';
+	import AddToLists from '$lib/components/AddToLists.svelte';
 	import BoxArt from '$lib/components/BoxArt.svelte';
 	import CountdownToast from '$lib/components/CountdownToast.svelte';
 	import Hint, { type HintExample } from '$lib/components/Hint.svelte';
@@ -24,6 +27,9 @@
 	const live = getLive();
 
 	let drawer = $state<CampaignTarget | null>(null);
+	// A card lists this many campaigns; the rest sit behind "+N more" so the art doesn't stretch.
+	const CAMP_CAP = 5;
+	let campsOpen = $state<Record<string, boolean>>({});
 
 	let now = $state(Date.now());
 	$effect(() => {
@@ -62,6 +68,8 @@
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let flash: ReturnType<typeof setTimeout> | undefined;
 	let seq = 0;
+	let addedMsg = $state<string | null>(null);
+	let listFailed = $state<string | null>(null);
 
 	type View = 'cards' | 'list';
 	const VIEW_KEY = 'grub.games.view';
@@ -119,6 +127,8 @@
 		clearTimeout(timer);
 		searchFailed = false;
 		dupe = null;
+		addedMsg = null;
+		listFailed = null;
 		linkErr = null;
 		const text = q.trim();
 		const mine = ++seq;
@@ -161,24 +171,43 @@
 		qInput?.setSelectionRange(...slugRange(link));
 	}
 
-	async function add(name: string): Promise<void> {
-		busy = name;
+	/** Where the game already is, e.g. "On Shared #3, Kick"; empty when on no list. */
+	function where(g: ListGame, sharedAt: number | null): string {
+		const on = live.lists.filter((l) => hasGame(l.games, g)).map((l) => l.name);
+		if (sharedAt !== null) on.unshift(t('games.shared_at', { n: sharedAt }));
+		return on.length > 0 ? t('games.on_where', { where: on.join(', ') }) : '';
+	}
+
+	/** Adds the game to Shared and each named list in ids; true when something took it. */
+	async function addTo(g: ListGame, ids: string[]): Promise<boolean> {
+		busy = g.name;
 		failed = false;
 		dupe = null;
 		linkErr = null;
-		try {
-			await api.addGame(name);
+		addedMsg = null;
+		listFailed = null;
+		const r = await addToLists(api, live.lists, g, ids);
+		dupe = r.dupe;
+		linkErr = r.linkErr;
+		failed = r.failed;
+		const done = [...(r.shared ? [t('games.shared_short')] : []), ...r.done];
+		if (done.length > 0) {
+			addedMsg = t('games.added_to', { game: r.game.name, lists: done.join(', ') });
 			q = '';
 			hits = [];
 			seq++;
-		} catch (e) {
-			dupe = dupePriority(e);
-			linkErr = linkErrorKey(e);
-			failed = dupe === null && linkErr === null;
-		} finally {
-			busy = null;
 		}
+		if (r.missed.length > 0) listFailed = t('games.add_to_failed', { lists: r.missed.join(', ') });
+		busy = null;
 		await reload();
+		if (r.done.length + r.missed.length > 0) {
+			try {
+				live.lists = await api.lists();
+			} catch {
+				/* the lists event refetches */
+			}
+		}
+		return done.length > 0;
 	}
 
 	// The miner applies a saved order a few seconds after the last save; the
@@ -235,6 +264,23 @@
 		return commit(keep.map((k) => games.find((g) => g.id === k)!));
 	}
 
+	// Removing from the search results: the hits stay open, so mark the
+	// removed one as addable again and shift the later ranks up.
+	let confirmingHit = $state<string | null>(null);
+	async function removeHit(hit: SearchHit): Promise<void> {
+		confirmingHit = null;
+		const gone = hit.priority;
+		await remove(hit.id);
+		if (failed) return;
+		hits = hits.map((h) =>
+			h.id === hit.id
+				? { ...h, chosen: false, priority: null }
+				: gone !== null && h.priority !== null && h.priority > gone
+					? { ...h, priority: h.priority - 1 }
+					: h
+		);
+	}
+
 	const dragOpts = {
 		enabled: () => !saving && !ending,
 		onStart: (from: number) => (drag = { id: games[from].id, from, to: from }),
@@ -254,11 +300,13 @@
 			? t('home.state_mining')
 			: g.state === 'waiting'
 				? t('home.state_waiting')
-				: g.state === 'paused'
-					? t('home.state_paused')
-					: g.state === 'done'
-						? t('home.state_done')
-						: t('home.state_none');
+				: g.state === 'next_day'
+					? t('home.state_next_day')
+					: g.state === 'paused'
+						? t('home.state_paused')
+						: g.state === 'done'
+							? t('home.state_done')
+							: t('home.state_none');
 	}
 
 	onDestroy(() => {
@@ -322,33 +370,44 @@
 				{#if sugg.length > 0}
 					<ul class="sugg">
 						{#each sugg as s (s.kind === 'hit' ? `h:${s.hit.id}` : 'add')}
+							{@const g = s.kind === 'hit' ? { id: s.hit.id, name: s.hit.name } : { id: '', name: s.name }}
+							{@const onShared = s.kind === 'hit' && s.hit.chosen}
+							{@const on = where(g, s.kind === 'hit' && s.hit.chosen ? s.hit.priority : null)}
 							<li>
 								{#if s.kind === 'hit'}
 									{@const m = matchParts(s.hit.name, q)}
 									<span class="thumb" aria-hidden="true"><BoxArt src={s.hit.box_art_url || null} name={s.hit.name} size="sm" /></span>
 									<span class="nm">
 										<b>{m.pre}{#if m.hit}<mark>{m.hit}</mark>{/if}{m.post}</b>
-										{#if s.hit.chosen && s.hit.priority !== null}
-											<small>{t('games.already', { n: s.hit.priority })}</small>
-										{/if}
+										{#if on}<small>{on}</small>{/if}
 									</span>
-									<button
-										type="button"
-										class="add-btn"
-										disabled={s.hit.chosen || busy !== null}
-										onclick={() => add(s.hit.name)}>{s.hit.chosen ? t('games.added') : t('games.add')}</button
-									>
+									{#if s.hit.chosen && confirmingHit === s.hit.id}
+										{@const hit = s.hit}
+										<span class="conf">
+											<span>{t('games.remove_confirm', { game: hit.name })}</span>
+											<button type="button" class="danger" disabled={saving} onclick={() => removeHit(hit)}>{t('games.remove')}</button>
+											<button type="button" class="plain" onclick={() => (confirmingHit = null)}>{t('games.cancel')}</button>
+										</span>
+									{:else if s.hit.chosen}
+										{@const id = s.hit.id}
+										<button type="button" class="add-btn rm-btn" disabled={saving} onclick={() => (confirmingHit = id)}>{t('games.remove')}</button>
+									{/if}
 								{:else}
 									<span class="thumb" aria-hidden="true">+</span>
-									<span class="nm"><b>{t('games.add_named', { name: s.name })}</b></span>
-									<button type="button" class="add-btn" disabled={busy !== null} onclick={() => add(s.name)}>{t('games.add')}</button>
+									<span class="nm">
+										<b>{t('games.add_named', { name: s.name })}</b>
+										{#if on}<small>{on}</small>{/if}
+									</span>
 								{/if}
+								<AddToLists game={g} {onShared} label={onShared ? null : t('games.add')} disabled={busy !== null} onadd={(ids) => addTo(g, ids)} />
 							</li>
 						{/each}
 					</ul>
 				{:else}
 					<Hint examples={addExamples} onpick={pickExample} />
 				{/if}
+				{#if addedMsg}<p class="added" role="status">{addedMsg}</p>{/if}
+				{#if listFailed}<p class="err" role="alert">{listFailed}</p>{/if}
 				{#if dupe !== null}<p class="note" role="status">{t('games.already', { n: dupe })}</p>{/if}
 				{#if linkErr}<p class="err" role="alert">{t(linkErr)}</p>{/if}
 				{#if searchFailed}<p class="err" role="alert">{t('home.search_failed')}</p>{/if}
@@ -369,6 +428,7 @@
 							<span class="rk">{String(i + 1).padStart(2, '0')}</span>
 							{@render grip(g, i)}
 							<span class="rname">{g.name}</span>
+							{@render removeCtl(g, false)}
 						</div>
 					{:else}
 					<article class="game" class:moved={moved === g.id} class:dragging={drag?.id === g.id}>
@@ -381,21 +441,13 @@
 							<div class="status">
 								<h3 class="gname">{g.name}</h3>
 								<span class="state {g.state}">{stateText(g)}</span>
-								{#if confirming === g.id}
-									<span class="conf">
-										<span>{t('games.remove_confirm', { game: g.name })}</span>
-										<button type="button" class="danger" onclick={() => remove(g.id)}>{t('games.remove')}</button>
-										<button type="button" class="plain" onclick={() => (confirming = null)}>{t('games.cancel')}</button>
-									</span>
-								{:else}
-									<button type="button" class="rm" onclick={() => (confirming = g.id)}>
-										<Icon name="x" size={14} />{t('games.remove')}
-									</button>
-								{/if}
+								{@render removeCtl(g, true)}
 							</div>
 							{#if g.campaigns.length > 0}
+								{@const extra = g.campaigns.length - CAMP_CAP}
+								{@const open = campsOpen[g.id] === true}
 								<ul class="camps">
-									{#each g.campaigns as c (`${c.platform}/${c.id}`)}
+									{#each open || extra <= 0 ? g.campaigns : g.campaigns.slice(0, CAMP_CAP) as c (`${c.platform}/${c.id}`)}
 										<li>
 											<button
 												type="button"
@@ -410,6 +462,13 @@
 											</button>
 										</li>
 									{/each}
+									{#if extra > 0}
+										<li>
+											<button type="button" class="more" aria-expanded={open} onclick={() => (campsOpen[g.id] = !open)}>
+												{open ? t('games.camps_less') : t('games.camps_more', { n: extra })}
+											</button>
+										</li>
+									{/if}
 								</ul>
 							{:else}
 								<p class="muted">{t('games.nothing_live', { rel: relTime(lastScan, now) })}{#if nextText} · {nextText}{/if}</p>
@@ -440,6 +499,21 @@
 
 <CampaignDrawer target={drawer} onclose={() => (drawer = null)} />
 
+	<!-- ask: show the "Remove {game}?" line; a list row already names the game. -->
+	{#snippet removeCtl(g: Game, ask: boolean)}
+		{#if confirming === g.id}
+			<span class="conf">
+				{#if ask}<span>{t('games.remove_confirm', { game: g.name })}</span>{/if}
+				<button type="button" class="danger" onclick={() => remove(g.id)}>{t('games.remove')}</button>
+				<button type="button" class="plain" onclick={() => (confirming = null)}>{t('games.cancel')}</button>
+			</span>
+		{:else}
+			<button type="button" class="rm" aria-label={t('accounts.games_remove', { game: g.name })} onclick={() => (confirming = g.id)}>
+				<Icon name="x" size={14} />{t('games.remove')}
+			</button>
+		{/if}
+	{/snippet}
+
 	{#snippet grip(g: Game, i: number)}
 		{#if ending}
 			<div class="grip locked" title={t('settings.pm_ending_soonest')}>
@@ -467,7 +541,7 @@
 <style>
 	.cols.with-rail {
 		display: grid;
-		grid-template-columns: 250px minmax(0, 1fr);
+		grid-template-columns: 280px minmax(0, 1fr);
 		gap: 22px;
 		align-items: start;
 	}
@@ -634,11 +708,27 @@
 		border-color: var(--accent);
 		color: var(--accent);
 	}
+	.add-btn:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+	.rm-btn:hover:not(:disabled) {
+		border-color: color-mix(in srgb, var(--red) 45%, transparent);
+		color: var(--red);
+	}
 	.add-btn:disabled {
 		color: var(--t2);
 		background: none;
 		border-color: transparent;
 		cursor: default;
+	}
+	.sugg li {
+		position: relative;
+	}
+	.added {
+		margin: 8px 2px 0;
+		font-size: 12.5px;
+		color: var(--green);
 	}
 	.note {
 		margin: 8px 2px 0;
@@ -722,7 +812,7 @@
 		margin-top: 4px;
 	}
 	.game.row {
-		grid-template-columns: 40px auto minmax(0, 1fr);
+		grid-template-columns: 40px auto minmax(0, 1fr) auto;
 		align-items: center;
 		height: 38px;
 		border-radius: 8px;
@@ -747,6 +837,11 @@
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+	.row .rm,
+	.row .conf {
+		margin-right: 10px;
+		flex-wrap: nowrap;
 	}
 	.game {
 		display: grid;
@@ -809,7 +904,8 @@
 		overflow: hidden;
 		isolation: isolate;
 		display: grid;
-		min-height: 112px;
+		/* 3:4 at 116px wide; a taller card crops the sides rather than leaving a gap. */
+		min-height: 155px;
 	}
 	.artw::after {
 		content: '';
@@ -831,7 +927,7 @@
 		color: rgba(255, 255, 255, 0.9);
 	}
 	.artw :global(.art) {
-		min-height: 112px;
+		min-height: 0;
 	}
 	.body {
 		padding: 14px 18px;
@@ -878,7 +974,8 @@
 		color: var(--green);
 		background: var(--green-soft);
 	}
-	.state.waiting {
+	.state.waiting,
+	.state.next_day {
 		color: var(--chip-wait);
 		background: var(--accent-soft);
 	}
@@ -990,6 +1087,26 @@
 		font: 12px var(--mono);
 		white-space: nowrap;
 	}
+	.more {
+		justify-self: start;
+		margin: -2px -6px;
+		padding: 2px 6px;
+		border: 0;
+		border-radius: 6px;
+		background: none;
+		color: var(--t2);
+		font: inherit;
+		font-size: 12px;
+		cursor: pointer;
+	}
+	.more:hover {
+		color: var(--text);
+		background: var(--surface-2);
+	}
+	.more:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 0;
+	}
 	.links {
 		margin: 10px 0 0;
 		padding: 0;
@@ -1004,6 +1121,8 @@
 		gap: 4px 8px;
 		color: var(--amber);
 		font-size: 13px;
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.links a {
 		color: var(--accent);
@@ -1039,12 +1158,13 @@
 			padding: 12px 14px;
 		}
 		.camp {
-			grid-template-columns: 14px 1fr 12px;
+			grid-template-columns: 14px minmax(0, 1fr) 12px;
 		}
 		.camps li small {
 			grid-column: 2;
 			grid-row: 2;
 			margin-top: -4px;
+			white-space: normal;
 		}
 	}
 </style>

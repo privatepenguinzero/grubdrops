@@ -282,6 +282,50 @@ func (q *Queries) ListClaimLogBenefitIDs(ctx context.Context, accountID string) 
 	return items, nil
 }
 
+const listClaimLogBetween = `-- name: ListClaimLogBetween :many
+SELECT account_id, benefit_id, platform, game, campaign_id, campaign_name, benefit_name, image_url, code, source, claimed_at FROM claim_log WHERE claimed_at >= ?1 AND claimed_at < ?2 ORDER BY claimed_at ASC, benefit_id ASC
+`
+
+type ListClaimLogBetweenParams struct {
+	Since int64 `json:"since"`
+	Until int64 `json:"until"`
+}
+
+func (q *Queries) ListClaimLogBetween(ctx context.Context, arg ListClaimLogBetweenParams) ([]ClaimLog, error) {
+	rows, err := q.db.QueryContext(ctx, listClaimLogBetween, arg.Since, arg.Until)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ClaimLog
+	for rows.Next() {
+		var i ClaimLog
+		if err := rows.Scan(
+			&i.AccountID,
+			&i.BenefitID,
+			&i.Platform,
+			&i.Game,
+			&i.CampaignID,
+			&i.CampaignName,
+			&i.BenefitName,
+			&i.ImageUrl,
+			&i.Code,
+			&i.Source,
+			&i.ClaimedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listClaimLogForCampaign = `-- name: ListClaimLogForCampaign :many
 SELECT account_id, benefit_id, platform, game, campaign_id, campaign_name, benefit_name, image_url, code, source, claimed_at FROM claim_log WHERE platform = ? AND campaign_id = ?
 ORDER BY claimed_at ASC, account_id ASC, benefit_id ASC
@@ -514,6 +558,38 @@ func (q *Queries) ListRecentClaimLog(ctx context.Context, limit int64) ([]ClaimL
 			&i.Source,
 			&i.ClaimedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWatchMinutesDay = `-- name: ListWatchMinutesDay :many
+SELECT account_id, minutes FROM watch_minutes WHERE day = ? AND minutes > 0 ORDER BY minutes DESC, account_id
+`
+
+type ListWatchMinutesDayRow struct {
+	AccountID string `json:"account_id"`
+	Minutes   int64  `json:"minutes"`
+}
+
+func (q *Queries) ListWatchMinutesDay(ctx context.Context, day string) ([]ListWatchMinutesDayRow, error) {
+	rows, err := q.db.QueryContext(ctx, listWatchMinutesDay, day)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWatchMinutesDayRow
+	for rows.Next() {
+		var i ListWatchMinutesDayRow
+		if err := rows.Scan(&i.AccountID, &i.Minutes); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

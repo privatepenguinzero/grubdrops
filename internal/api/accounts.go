@@ -29,6 +29,7 @@ func (s *server) routesAccounts(r chi.Router) {
 	r.Delete("/accounts/{id}", s.deleteAccount)
 	r.Put("/accounts/{id}/enabled", s.setAccountEnabled)
 	r.Put("/accounts/{id}/skip-sleep", s.setAccountSkipSleep)
+	r.Put("/accounts/{id}/streaks-over-drops", s.setAccountStreaksOverDrops)
 	r.Put("/accounts/{id}/points-mode", s.setAccountPointsMode)
 	r.Post("/accounts/{id}/twitch/device", s.twitchDeviceStart)
 	r.Get("/accounts/{id}/twitch/device", s.twitchDeviceStatus)
@@ -49,19 +50,23 @@ type accountAuthJSON struct {
 }
 
 type accountJSON struct {
-	ID           string           `json:"id"`
-	Platform     string           `json:"platform"`
-	Name         string           `json:"name"`          // custom name, else the platform name
-	PlatformName string           `json:"platform_name"` // the platform login
-	AvatarURL    string           `json:"avatar_url"`
-	State        string           `json:"state"`
-	NeedsLogin   bool             `json:"needs_login"`
-	Enabled      bool             `json:"enabled"`        // false: paused, the runner idles
-	OwnGames     bool             `json:"own_games"`      // true: mines its own game list
-	OwnGameCount int              `json:"own_game_count"` // games on the own list, 0 while own_games is off
-	SkipSleep    bool             `json:"skip_sleep"`     // true: ignores the sleep window
-	PointsMode   string           `json:"points_mode"`    // off, drops_points or points_only
-	Auth         *accountAuthJSON `json:"auth"`           // null until a check has run
+	ID           string  `json:"id"`
+	Platform     string  `json:"platform"`
+	Name         string  `json:"name"`          // custom name, else the platform name
+	PlatformName string  `json:"platform_name"` // the platform login
+	AvatarURL    string  `json:"avatar_url"`
+	State        string  `json:"state"`
+	NeedsLogin   bool    `json:"needs_login"`
+	Enabled      bool    `json:"enabled"`     // false: paused, the runner idles
+	ListID       *string `json:"list_id"`     // the named list it mines, null = the shared list
+	GameCount    int     `json:"game_count"`  // games it mines: its list minus its skips
+	SkipCount    int     `json:"skip_count"`  // its skips that are on its list
+	SkipSleep    bool    `json:"skip_sleep"`  // true: ignores the sleep window
+	PointsMode   string  `json:"points_mode"` // off, drops_points or points_only
+	// StreaksOverDrops true: a Twitch drop watch may leave for a Points
+	// watch channel owed its watch streak, then come back.
+	StreaksOverDrops bool             `json:"streaks_over_drops"`
+	Auth             *accountAuthJSON `json:"auth"` // null until a check has run
 }
 
 // checkedAt is nil when no check has run.
@@ -91,6 +96,12 @@ func (s *server) listAccounts(w http.ResponseWriter, r *http.Request) {
 			states[sn.AccountID] = string(sn.State)
 		}
 	}
+	var counts map[string]store.GameCount
+	if s.d.Lists != nil {
+		if counts, err = s.d.Lists.Counts(ctx, accs); err != nil {
+			slog.Warn("accounts: game counts failed", "kind", "error", "err", err)
+		}
+	}
 	out := make([]accountJSON, 0, len(accs))
 	for _, a := range accs {
 		state := states[a.ID]
@@ -107,16 +118,14 @@ func (s *server) listAccounts(w http.ResponseWriter, r *http.Request) {
 			State:      state,
 			NeedsLogin: state == string(runner.StateNeedsLogin) || !hasSession,
 			Enabled:    a.Enabled != 0,
-			OwnGames:   a.OwnGames != 0,
+			ListID:     listIDPtr(a.ListID),
 			SkipSleep:  a.SkipSleep != 0,
 			PointsMode: a.PointsMode,
+
+			StreaksOverDrops: a.StreaksOverDrops != 0,
 		}
-		if a.OwnGames != 0 && s.d.AccountGames != nil {
-			if list, err := s.d.AccountGames.List(ctx, a.ID); err == nil {
-				item.OwnGameCount = len(list)
-			} else {
-				slog.Warn("accounts: own game list lookup failed", "kind", "error", "account", a.ID, "err", err)
-			}
+		if c, ok := counts[a.ID]; ok {
+			item.GameCount, item.SkipCount = c.Games, c.Skips
 		}
 		if res, ok := authcheck.Load(ctx, s.d.Q, a.ID); ok {
 			item.Auth = &accountAuthJSON{OK: res.OK, Detail: res.Msg, CheckedAt: checkedAt(res.CheckedAt)}
@@ -150,10 +159,17 @@ func (s *server) createAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	id := genAccountID()
 	now := time.Now().Unix()
+	// A Kick account starts on Drops + points, as Kick accounts always ran
+	// before they had a points mode: its Points watch channels fill idle
+	// time. Set in the insert, so a failure cannot leave a row on `off`.
+	mode := ""
+	if body.Platform == "kick" {
+		mode = string(platform.PointsDropsPoints)
+	}
 	if _, err := s.d.Q.CreateAccount(r.Context(), gen.CreateAccountParams{
 		ID: id, Platform: body.Platform, DisplayName: name,
 		Status: "idle", FingerprintJson: "{}", Enabled: 1,
-		CreatedAt: now, UpdatedAt: now,
+		CreatedAt: now, UpdatedAt: now, PointsMode: mode,
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
@@ -318,14 +334,46 @@ func (s *server) setAccountSkipSleep(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// setAccountStreaksOverDrops turns Streaks over drops on or off for the
+// account. The runner reads it live: a drop watch looks at its next tick, and
+// a streak watch already running ends as usual.
+func (s *server) setAccountStreaksOverDrops(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var body struct {
+		StreaksOverDrops *bool `json:"streaks_over_drops"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if body.StreaksOverDrops == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	if _, ok := s.account(w, r, id); !ok {
+		return
+	}
+	var v int64
+	if *body.StreaksOverDrops {
+		v = 1
+	}
+	if err := s.d.Q.SetAccountStreaksOverDrops(r.Context(), gen.SetAccountStreaksOverDropsParams{
+		StreaksOverDrops: v, UpdatedAt: time.Now().Unix(), ID: id,
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	s.accountSettingsChanged(id)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // setAccountPointsMode sets how the account treats channel points: off (no
 // Force watch, no points requests), drops_points or points_only (no drops,
 // only the Force watch channels). The runner reads it live: points claims
 // start or stop on the current watch, a force watch ends when points turn
 // off, points only ends a drop watch, leaving it lets a drop win at once,
 // and an idle account may pick a force channel once points turn on. Twitch
-// only: an account on another platform gets 400 points_unsupported_platform
-// and always Force watches (see platform.EffectivePointsMode).
+// and Kick: an account on another platform gets 400
+// points_unsupported_platform (see platform.EffectivePointsMode).
 func (s *server) setAccountPointsMode(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var body struct {
@@ -388,32 +436,23 @@ func (s *server) account(w http.ResponseWriter, r *http.Request, id string) (gen
 	return acc, true
 }
 
-type accountGameJSON struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
-// accountGamesJSON is an account's own game list. Games is kept while Own is
-// off, so turning it on again brings the list back.
+// accountGamesJSON is the list an account mines, null for the shared list,
+// and the game ids on it the account skips.
 type accountGamesJSON struct {
-	Own   bool              `json:"own"`
-	Games []accountGameJSON `json:"games"`
+	ListID *string  `json:"list_id"`
+	Skip   []string `json:"skip"`
 }
 
-func (s *server) accountGamesView(ctx context.Context, a gen.Account) (accountGamesJSON, error) {
-	list, err := s.d.AccountGames.List(ctx, a.ID)
-	if err != nil {
-		return accountGamesJSON{}, err
+// listIDPtr is a nullable list id as JSON: nil for the shared list.
+func listIDPtr(id sql.NullString) *string {
+	if !id.Valid {
+		return nil
 	}
-	out := accountGamesJSON{Own: a.OwnGames != 0, Games: make([]accountGameJSON, 0, len(list))}
-	for _, g := range list {
-		out.Games = append(out.Games, accountGameJSON{ID: g.ID, Name: g.Name})
-	}
-	return out, nil
+	return &id.String
 }
 
 func (s *server) getAccountGames(w http.ResponseWriter, r *http.Request) {
-	if s.d.AccountGames == nil {
+	if s.d.Lists == nil {
 		writeErr(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
@@ -421,30 +460,26 @@ func (s *server) getAccountGames(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	v, err := s.accountGamesView(r.Context(), a)
+	skip, err := s.d.Lists.Skips(r.Context(), a)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	writeJSON(w, http.StatusOK, v)
+	writeJSON(w, http.StatusOK, accountGamesJSON{ListID: listIDPtr(a.ListID), Skip: skip})
 }
 
-// maxAccountGames caps one account's list.
-const maxAccountGames = 100
+// maxAccountSkips caps one account's skips.
+const maxAccountSkips = 100
 
-// putAccountGames sets whether the account mines its own list and, when
-// games is sent, replaces that list in rank order. A game with an id must be
-// in the games table; one with only a name is added to it, like the Games
-// page does, but not to the global list.
+// putAccountGames puts the account on a named list, or the shared list for
+// a null list_id, and replaces its skips. Skips of games not on that list are
+// dropped. The runner rebuilds with the new games.
 func (s *server) putAccountGames(w http.ResponseWriter, r *http.Request) {
-	if s.d.AccountGames == nil {
+	if s.d.Lists == nil {
 		writeErr(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
-	var in struct {
-		Own   bool              `json:"own"`
-		Games []accountGameJSON `json:"games"`
-	}
+	var in accountGamesJSON
 	if !readJSON(w, r, &in) {
 		return
 	}
@@ -452,61 +487,19 @@ func (s *server) putAccountGames(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if len(in.Games) > maxAccountGames {
+	if len(in.Skip) > maxAccountSkips {
 		writeErr(w, http.StatusBadRequest, "bad_request")
 		return
 	}
-	ctx := r.Context()
-	var ids []string
-	if in.Games != nil {
-		all, err := s.d.Q.ListAllGames(ctx)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "internal")
-			return
-		}
-		known := make(map[string]bool, len(all))
-		for _, g := range all {
-			known[g.ID] = true
-		}
-		ids = make([]string, 0, len(in.Games))
-		var add []accountGameJSON
-		for _, g := range in.Games {
-			if g.ID != "" {
-				if !known[g.ID] {
-					writeErr(w, http.StatusBadRequest, "bad_request")
-					return
-				}
-				ids = append(ids, g.ID)
-				continue
-			}
-			id, ok := gameRowID(g.Name)
-			if !ok {
-				writeErr(w, http.StatusBadRequest, "bad_request")
-				return
-			}
-			id, exists := matchGameRow(all, id, g.Name)
-			if !exists && !known[id] {
-				add = append(add, accountGameJSON{ID: id, Name: g.Name})
-				known[id] = true
-			}
-			ids = append(ids, id)
-		}
-		for _, g := range add {
-			if err := s.insertGame(ctx, g.ID, g.Name); err != nil {
-				writeErr(w, http.StatusInternalServerError, "internal")
-				return
-			}
-		}
+	var listID sql.NullString
+	if in.ListID != nil {
+		listID = sql.NullString{String: *in.ListID, Valid: true}
 	}
-	if err := s.d.AccountGames.Set(ctx, a.ID, in.Own, ids); err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal")
+	kept, err := s.d.Lists.SetAccount(r.Context(), a.ID, listID, in.Skip)
+	if errors.Is(err, store.ErrNoList) {
+		writeErr(w, http.StatusBadRequest, "bad_request")
 		return
 	}
-	a.OwnGames = 0
-	if in.Own {
-		a.OwnGames = 1
-	}
-	v, err := s.accountGamesView(ctx, a)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
@@ -515,7 +508,7 @@ func (s *server) putAccountGames(w http.ResponseWriter, r *http.Request) {
 	if s.d.Hub != nil {
 		s.d.Hub.Publish(Event{Name: EventAccounts, Data: struct{}{}})
 	}
-	writeJSON(w, http.StatusOK, v)
+	writeJSON(w, http.StatusOK, accountGamesJSON{ListID: listIDPtr(listID), Skip: kept})
 }
 
 // postAccountCheckLogin runs the account's auth probe now and returns the result.
@@ -556,7 +549,7 @@ func (s *server) postAccountRestart(w http.ResponseWriter, r *http.Request) {
 //	create account                 rebuild   no runner yet
 //	pause / resume                 rebuild   a paused account has no runner
 //	login (Twitch, Kick, paste)    rebuild   the session is baked into the runner
-//	own games list                 rebuild   the game list is baked into the
+//	account game list, skips       rebuild   the game list is baked into the
 //	                                         runner and its backend session
 //	Restart                        rebuild   asked for
 //	remove account                 remove    the runner goes
@@ -578,6 +571,8 @@ func (s *server) postAccountRestart(w http.ResponseWriter, r *http.Request) {
 //	                                         unless preempt switches; a Force
 //	                                         watch ends only for a watchable drop
 //	global games list              rebuild   after a 10 s settle (roster)
+//	named list games, list delete  rebuild   its accounts, after a 10 s settle
+//	                                         (roster)
 //	force watch list               live      Pool.ForceListChanged (roster)
 func (s *server) accountChanged(id string) {
 	if s.d.AccountChanged != nil {
@@ -614,6 +609,9 @@ func (s *server) purgeAccount(ctx context.Context, id string) error {
 	qtx := s.d.Q.WithTx(tx)
 
 	if err := qtx.DeleteAccountSession(ctx, id); err != nil {
+		return err
+	}
+	if err := qtx.ClearAccountSkips(ctx, id); err != nil {
 		return err
 	}
 	if err := qtx.ClearAccountGames(ctx, id); err != nil {

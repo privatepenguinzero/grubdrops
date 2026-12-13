@@ -91,6 +91,9 @@ type PubSubHooks struct {
 	// channel. Only channels added through RaidJoiner.SubscribeRaids
 	// emit it. Twitch may repeat it for the same raidID.
 	OnRaid func(channelID, raidID string)
+	// OnWatchStreak fires when community-points-user-v1.<uid> reports
+	// points earned for a watch streak on channelID.
+	OnWatchStreak func(channelID string)
 }
 
 // PubSubAware is an optional backend capability. Backends that expose
@@ -247,9 +250,18 @@ func (m PointsMode) On() bool {
 }
 
 // PointsSupported reports whether accounts on platform plat have channel
-// points. Twitch only.
+// points, and so a points mode: Twitch, and Kick, whose points seem to accrue
+// while watching, with no bonus to claim.
 func PointsSupported(plat string) bool {
-	return plat == "twitch"
+	return plat == "twitch" || plat == "kick"
+}
+
+// BalancesSupported reports whether accounts on platform plat can read
+// channel-points balances: Twitch, and Kick. Kick has no bonus to claim; its
+// balance seems to grow with watch time (in our tests only after one chat
+// message on the channel, from a single observation).
+func BalancesSupported(plat string) bool {
+	return plat == "twitch" || plat == "kick"
 }
 
 // EffectivePointsMode is the mode an account on platform plat runs with,
@@ -317,7 +329,7 @@ var ErrNoPointsBalance = errors.New("channel points: no balance on this channel"
 
 // PointsBalancer is optional: read the account's channel-points balance on
 // a channel without claiming anything. A channel with no balance returns
-// ErrNoPointsBalance. Twitch only.
+// ErrNoPointsBalance. Twitch and Kick.
 type PointsBalancer interface {
 	ChannelPointsBalance(ctx context.Context, s Session, channel string) (int, error)
 }
@@ -326,6 +338,31 @@ type PointsBalancer interface {
 // whatever their game. Twitch only.
 type ReadyDropLister interface {
 	ReadyDrops(ctx context.Context, s Session) ([]ReadyDrop, error)
+}
+
+// WatchStreak is the account's watch streak on one channel, as Twitch
+// reports it. StreamID and StreamStart are empty when the channel is
+// offline.
+type WatchStreak struct {
+	ChannelID   string
+	Login       string
+	Value       int
+	AchievedAt  time.Time
+	StreamID    string
+	StreamStart time.Time
+}
+
+// Owed reports whether the channel is live and the streak was last earned
+// before the current broadcast started: watching it now extends the streak.
+func (w WatchStreak) Owed() bool {
+	return !w.StreamStart.IsZero() && w.AchievedAt.Before(w.StreamStart)
+}
+
+// StreakReader is optional: the account's watch streaks. Only channels
+// where the account has a streak are listed; a channel missing from the
+// list is unknown. Twitch only.
+type StreakReader interface {
+	WatchStreaks(ctx context.Context, s Session) ([]WatchStreak, error)
 }
 
 // OwnedRewardLister is optional: the rewards the account already holds and

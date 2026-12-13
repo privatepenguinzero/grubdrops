@@ -45,6 +45,15 @@ func TestRoster_SleepWindow(t *testing.T) {
 	want := now.Add(120 * time.Minute)
 	assert.WithinDuration(t, want, wake, timeutil.SleepJitter+time.Minute)
 
+	// Shift 0 wakes at the set end exactly.
+	win.JitterMin = 0
+	require.NoError(t, e.ro.settings.SetSleepWindow(e.ctx, win))
+	e.ro.settingsChanged()
+	wake, in = cfg.SleepUntil(now)
+	require.True(t, in)
+	assert.Equal(t, timeutil.FormatClock(m+120), wake.In(tokyo).Format("15:04"))
+	win.JitterMin = 20
+
 	// The same window read in UTC (Tokyo is UTC+9) is not around now.
 	e.ro.zone = func() *time.Location { return time.UTC }
 	_, in = cfg.SleepUntil(now)
@@ -169,4 +178,42 @@ func TestRoster_SharedTwitchCatalog(t *testing.T) {
 	camps, err = e.ro.sharedTwitchCatalog(e.ctx)
 	assert.NoError(t, err)
 	assert.Nil(t, camps, "no source")
+}
+
+// The runner's WatchStreak reads the saved setting, off by default, live
+// after settingsChanged.
+func TestRoster_WatchStreak(t *testing.T) {
+	e := newRosterEnv(t)
+	e.ro.settings = store.NewSettings(e.q)
+	a := e.account(t, "a1", 1, true)
+	cfg := e.ro.runnerConfig(e.ctx, a, e.fake, platform.Session{}, nil)
+	require.NotNil(t, cfg.WatchStreak)
+	assert.False(t, cfg.WatchStreak(), "off by default")
+
+	require.NoError(t, e.ro.settings.SetWatchStreak(e.ctx, true))
+	e.ro.settingsChanged()
+	assert.True(t, cfg.WatchStreak())
+
+	require.NoError(t, e.ro.settings.SetWatchStreak(e.ctx, false))
+	e.ro.settingsChanged()
+	assert.False(t, cfg.WatchStreak())
+}
+
+// The runner's SecondStream reads the saved setting, off by default, live
+// after settingsChanged.
+func TestRoster_SecondStream(t *testing.T) {
+	e := newRosterEnv(t)
+	e.ro.settings = store.NewSettings(e.q)
+	a := e.account(t, "a1", 1, true)
+	cfg := e.ro.runnerConfig(e.ctx, a, e.fake, platform.Session{}, nil)
+	require.NotNil(t, cfg.SecondStream)
+	assert.False(t, cfg.SecondStream(), "off by default")
+
+	require.NoError(t, e.ro.settings.SetSecondStream(e.ctx, true))
+	e.ro.settingsChanged()
+	assert.True(t, cfg.SecondStream())
+
+	require.NoError(t, e.ro.settings.SetSecondStream(e.ctx, false))
+	e.ro.settingsChanged()
+	assert.False(t, cfg.SecondStream())
 }

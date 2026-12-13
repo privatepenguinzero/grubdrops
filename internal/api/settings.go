@@ -75,6 +75,9 @@ type settingsSleep struct {
 	Enabled bool   `json:"enabled"`
 	Start   string `json:"start"`
 	End     string `json:"end"`
+	// JitterMin is how far, in minutes, each account's start and end shift
+	// each day, 0 to 120. 0 keeps the set times.
+	JitterMin int `json:"jitter_min"`
 }
 
 // settingsSSO reports the OIDC SSO config, which comes from the env. It
@@ -105,6 +108,12 @@ type settingsBody struct {
 	Preempt         bool `json:"preempt"`
 	// FollowRaids joins raids from the watched Twitch channel. Read live.
 	FollowRaids bool `json:"follow_raids"`
+	// WatchStreak serves each new Points watch broadcast its Twitch watch
+	// streak first. Read at each force pick and recheck.
+	WatchStreak bool `json:"watch_streak"`
+	// SecondStream makes a Twitch Points watch watch a second channel too.
+	// Read live.
+	SecondStream bool `json:"second_stream"`
 	// KickDailyReward claims the Kick daily reward once it is ready. Read at
 	// each check.
 	KickDailyReward bool `json:"kick_daily_reward"`
@@ -218,6 +227,12 @@ func (s *server) loadSettings(ctx context.Context) (settingsBody, error) {
 	if b.FollowRaids, err = st.FollowRaids(ctx); err != nil {
 		return b, err
 	}
+	if b.WatchStreak, err = st.WatchStreak(ctx); err != nil {
+		return b, err
+	}
+	if b.SecondStream, err = st.SecondStream(ctx); err != nil {
+		return b, err
+	}
 	if b.KickDailyReward, err = st.KickDailyReward(ctx); err != nil {
 		return b, err
 	}
@@ -258,7 +273,7 @@ func (s *server) loadSettings(ctx context.Context) (settingsBody, error) {
 	if err != nil {
 		return b, err
 	}
-	b.Sleep = settingsSleep{Enabled: sleep.Enabled, Start: sleep.Start, End: sleep.End}
+	b.Sleep = settingsSleep{Enabled: sleep.Enabled, Start: sleep.Start, End: sleep.End, JitterMin: sleep.JitterMin}
 	b.SSO.Enabled = s.ssoOn()
 	if s.d.OIDC != nil {
 		b.SSO.Name = s.d.OIDC.Name()
@@ -341,6 +356,8 @@ type settingsPut struct {
 	ScanIntervalMin *int  `json:"scan_interval_min"`
 	Preempt         *bool `json:"preempt"`
 	FollowRaids     *bool `json:"follow_raids"`
+	WatchStreak     *bool `json:"watch_streak"`
+	SecondStream    *bool `json:"second_stream"`
 	KickDailyReward *bool `json:"kick_daily_reward"`
 	ExpShareCatalog *bool `json:"exp_share_catalog"`
 	// ShareCatalogAvailable is accepted so a client can send the GET body
@@ -360,9 +377,10 @@ type settingsPut struct {
 		IntervalSec   *int    `json:"interval_sec"`
 	} `json:"canary"`
 	Sleep *struct {
-		Enabled *bool   `json:"enabled"`
-		Start   *string `json:"start"`
-		End     *string `json:"end"`
+		Enabled   *bool   `json:"enabled"`
+		Start     *string `json:"start"`
+		End       *string `json:"end"`
+		JitterMin *int    `json:"jitter_min"`
 	} `json:"sleep"`
 	// SSO is accepted so a client can send the GET body back. Ignored.
 	SSO json.RawMessage `json:"sso"`
@@ -381,6 +399,9 @@ func mergeSleep(cur store.SleepWindow, req settingsPut) store.SleepWindow {
 		}
 		if p.End != nil {
 			cur.End = *p.End
+		}
+		if p.JitterMin != nil {
+			cur.JitterMin = *p.JitterMin
 		}
 	}
 	return cur
@@ -476,7 +497,7 @@ func (s *server) putSettings(w http.ResponseWriter, r *http.Request) {
 	// Checked merged with the saved window, so start == end is caught
 	// however the two arrive.
 	newSleep := mergeSleep(oldSleep, req)
-	if req.Sleep != nil && !store.ValidSleepWindow(newSleep.Start, newSleep.End) {
+	if req.Sleep != nil && (!store.ValidSleepWindow(newSleep.Start, newSleep.End) || !store.ValidSleepJitter(newSleep.JitterMin)) {
 		writeErr(w, http.StatusBadRequest, "bad_request")
 		return
 	}
@@ -496,6 +517,11 @@ func (s *server) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	oldRaids, err := st.FollowRaids(ctx)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	oldSecond, err := st.SecondStream(ctx)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
@@ -534,7 +560,9 @@ func (s *server) putSettings(w http.ResponseWriter, r *http.Request) {
 	// Follow raids is read live too: each watch subscribes to or drops its
 	// channel's raids now and keeps its channel.
 	raidsMoved := req.FollowRaids != nil && *req.FollowRaids != oldRaids
-	if (sleepMoved || raidsMoved) && s.d.Pool != nil {
+	// So is the second channel.
+	secondMoved := req.SecondStream != nil && *req.SecondStream != oldSecond
+	if (sleepMoved || raidsMoved || secondMoved) && s.d.Pool != nil {
 		s.d.Pool.SettingsChangedAll()
 	}
 	s.getSettings(w, r)
@@ -651,6 +679,16 @@ func (s *server) applyEngineSettings(ctx context.Context, req settingsPut) error
 	}
 	if req.FollowRaids != nil {
 		if err := st.SetFollowRaids(ctx, *req.FollowRaids); err != nil {
+			return err
+		}
+	}
+	if req.WatchStreak != nil {
+		if err := st.SetWatchStreak(ctx, *req.WatchStreak); err != nil {
+			return err
+		}
+	}
+	if req.SecondStream != nil {
+		if err := st.SetSecondStream(ctx, *req.SecondStream); err != nil {
 			return err
 		}
 	}

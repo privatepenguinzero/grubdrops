@@ -252,9 +252,9 @@ func run(ctx context.Context) error {
 	}
 	registry.Register(kickBackend)
 	logger.Info("kick backend enabled (utls HTTP transport)",
-		"sidecar", browserClient != nil,
+		"sidecar", kickBackend.CanBrowse(),
 		"watch_mode", kickWatchMode,
-		"browser_watch", kickWatchMode == store.KickWatchModeBrowser && browserClient != nil)
+		"browser_watch", kickWatchMode == store.KickWatchModeBrowser && kickBackend.CanBrowse())
 
 	// twitchBackend is the direct-HTTP backend used for the accrual canary
 	// probe (ProbeBeacon). It is always created even in browser-watch mode
@@ -459,7 +459,7 @@ func run(ctx context.Context) error {
 		q:           q,
 		sessions:    sessions,
 		chosen:      store.NewChosenGames(db, q),
-		own:         store.NewAccountGames(db, q),
+		lists:       store.NewGameLists(db, q),
 		skips:       store.NewSkips(q),
 		linkNotices: store.NewLinkNotices(q),
 		collector:   collector,
@@ -594,6 +594,7 @@ func run(ctx context.Context) error {
 			Minutes:  collector.Minutes,
 			Claims:   collector.Claims,
 			Notifier: notifier,
+			Accounts: q.ListAllAccounts,
 			Zone:     displayZone.Location,
 		})
 	})
@@ -614,10 +615,11 @@ func run(ctx context.Context) error {
 		UpdateStatus: updateStatus,
 
 		Chosen:       ro.chosen,
-		AccountGames: ro.own,
+		Lists:        ro.lists,
 		Board:        collector.Board,
 		GamesChanged: ro.requestGamesReloadSoon,
 		GamesSettle:  ro.settle,
+		ListChanged:  ro.requestListReloadSoon,
 		Discover:     discoverSvc,
 		ShareCatalogReady: func(ctx context.Context) bool {
 			return discover.CanShareCatalog(ctx, q.ListAllAccounts, sessions.Get)

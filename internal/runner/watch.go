@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/grubdrops/grubdrops/internal/plan"
@@ -59,6 +60,7 @@ func (r *Runner) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list channels: %w", err)
 	}
+	streams = r.withForceStreams(ctx, camp, streams)
 
 	r.mu.Lock()
 	now := time.Now()
@@ -118,6 +120,9 @@ func (r *Runner) start(ctx context.Context) error {
 	sort.SliceStable(streams, func(i, j int) bool {
 		return streams[i].ViewerCount > streams[j].ViewerCount
 	})
+	// Points watch channels the campaign counts on go first, in list
+	// order, so one watch earns the drop and that channel's points.
+	streams = preferForce(streams, r.forceChannels())
 
 	s := streams[0]
 	// A repeat day is not an advertised drop, so the probe cannot tell channels apart.
@@ -313,15 +318,7 @@ func (r *Runner) tick(ctx context.Context) error {
 			return nil
 		}
 		if noAdvance >= freezeThreshold {
-			slog.Info("runner benefit frozen (minutes not advancing); rotating channel", "kind", "state",
-				"account", r.cfg.AccountID, "benefit", benefit.ID, "benefit_name", benefit.Name,
-				"channel", handle.Channel, "stalled_min", p.MinutesWatched, "flat_polls", noAdvance)
-			r.stopWatch(ctx)
-			r.mu.Lock()
-			r.stalled[handle.Channel] = time.Now().Add(stalledChannelCooldown)
-			r.noAdvance = 0
-			r.mu.Unlock()
-			r.setState(ctx, StateStarting)
+			r.rotateFrozen(ctx, handle.Channel, benefit, p.MinutesWatched, noAdvance)
 			return nil
 		}
 	}
@@ -348,6 +345,15 @@ func (r *Runner) tick(ctx context.Context) error {
 				"channel", handle.Channel, "last_progress_min", prev)
 			r.skipCurrent(ctx, benefit.ID)
 			return nil
+		case prev == 0 && r.cfg.Platform == "kick":
+			// Kick lists a reward in /drops/progress only once it has watch
+			// time, and keeps claimed ones there flagged claimed. A missing
+			// reward has 0 minutes, so it is a flat poll: skipping it would
+			// stop the watch that has to credit it, for good (#117).
+			if n >= freezeThreshold {
+				r.rotateFrozen(ctx, handle.Channel, benefit, 0, n)
+				return nil
+			}
 		case n >= neverEnrolledThreshold && prev == 0:
 			slog.Warn("runner benefit never appeared in inventory (claimed or ghost); skipping", "kind", "state",
 				"account", r.cfg.AccountID, "benefit", benefit.ID, "benefit_name", benefit.Name,
@@ -355,6 +361,12 @@ func (r *Runner) tick(ctx context.Context) error {
 			r.skipCurrent(ctx, benefit.ID)
 			return nil
 		}
+	}
+
+	// Streaks over drops: a force channel owed its watch streak takes the
+	// watch for a few minutes, then the drop resumes (streak.go).
+	if r.maybeLeaveForStreak(ctx, target) {
+		return nil
 	}
 
 	r.mu.Lock()
@@ -470,6 +482,20 @@ func (r *Runner) unstalledLocked(streams []platform.Stream, now time.Time) []pla
 	return out
 }
 
+// rotateFrozen leaves a channel whose watch credits no minutes: the channel
+// cools down and the same target starts on another one.
+func (r *Runner) rotateFrozen(ctx context.Context, channel string, benefit platform.DropBenefit, minutes, polls int) {
+	slog.Info("runner benefit frozen (minutes not advancing); rotating channel", "kind", "state",
+		"account", r.cfg.AccountID, "benefit", benefit.ID, "benefit_name", benefit.Name,
+		"channel", channel, "stalled_min", minutes, "flat_polls", polls)
+	r.stopWatch(ctx)
+	r.mu.Lock()
+	r.stalled[channel] = time.Now().Add(stalledChannelCooldown)
+	r.noAdvance = 0
+	r.mu.Unlock()
+	r.setState(ctx, StateStarting)
+}
+
 // skipCurrent gives up on the benefit: remembers and persists the skip, stops
 // the watch and returns to picking.
 func (r *Runner) skipCurrent(ctx context.Context, benefitID string) {
@@ -495,8 +521,8 @@ func (r *Runner) clearWatchViewLocked() {
 	r.minutes = 0
 }
 
-// stopWatch ends the live watch, if any, its channel points and raid side
-// tasks and its channel subscription. The current target stays so a restart can resume the
+// stopWatch ends the live watch, if any, its channel points, raid and
+// second watch side tasks and its channel subscription. The current target stays so a restart can resume the
 // same drop; the snapshot's channel, viewers and minutes clear until the next
 // watch polls. The points task is taken in the same locked section that
 // clears the handle: startPoints checks the handle under that lock, so no
@@ -507,6 +533,8 @@ func (r *Runner) stopWatch(ctx context.Context) {
 	r.points = nil
 	rw := r.raids
 	r.raids = nil
+	xt := r.extra
+	r.extra = nil
 	h := r.handle
 	s := r.stream
 	r.handle = nil
@@ -515,6 +543,7 @@ func (r *Runner) stopWatch(ctx context.Context) {
 	r.mu.Unlock()
 	t.stop()
 	rw.stop(r)
+	xt.stop()
 	if h == nil {
 		return
 	}
@@ -600,4 +629,75 @@ func (r *Runner) shouldNotifyProgress(curMin, reqMin int) bool {
 		return true
 	}
 	return false
+}
+
+// preferForce moves the streams whose channel is on the force list to the
+// front, in force list order; the others keep their order behind them.
+// Channel names match case-insensitively.
+func preferForce(streams []platform.Stream, force []string) []platform.Stream {
+	if len(force) == 0 || len(streams) < 2 {
+		return streams
+	}
+	rank := make(map[string]int, len(force))
+	for i, login := range force {
+		k := strings.ToLower(login)
+		if _, dup := rank[k]; !dup && k != "" {
+			rank[k] = i
+		}
+	}
+	at := func(s platform.Stream) int {
+		if i, ok := rank[strings.ToLower(s.Channel)]; ok {
+			return i
+		}
+		return len(force)
+	}
+	out := slices.Clone(streams)
+	sort.SliceStable(out, func(i, j int) bool { return at(out[i]) < at(out[j]) })
+	return out
+}
+
+// withForceStreams adds the live Points watch channels that stream an open
+// campaign's game to its eligible streams. An open campaign (no channel
+// list) counts on any participating channel of its game, but the backend
+// lists only the busiest ones, so a smaller favourite is never offered. A
+// channel that does not take part shows no progress and is rotated out by
+// the freeze check, like any other. A restricted campaign is left as is:
+// only its own channels count.
+func (r *Runner) withForceStreams(ctx context.Context, camp platform.Campaign, streams []platform.Stream) []platform.Stream {
+	if camp.AllowedChannelCount > 0 || len(camp.AllowedChannels) > 0 || r.cfg.ForceLookup == nil {
+		return streams
+	}
+	force := r.forceChannels()
+	if len(force) == 0 {
+		return streams
+	}
+	have := make(map[string]bool, len(streams))
+	for _, s := range streams {
+		have[strings.ToLower(s.Channel)] = true
+	}
+	for _, login := range force {
+		k := strings.ToLower(login)
+		if k == "" || have[k] {
+			continue
+		}
+		s, live, err := r.cfg.ForceLookup(ctx, login)
+		if err != nil || !live || !sameGame(camp, s) {
+			continue
+		}
+		if s.Channel == "" {
+			s.Channel = login
+		}
+		have[k] = true
+		streams = append(streams, s)
+	}
+	return streams
+}
+
+// sameGame reports whether s streams camp's game: by game ID when both carry
+// one, else by name, ignoring case and spaces.
+func sameGame(camp platform.Campaign, s platform.Stream) bool {
+	if camp.GameID != "" && s.GameID != "" {
+		return camp.GameID == s.GameID
+	}
+	return camp.Game != "" && strings.EqualFold(strings.TrimSpace(camp.Game), strings.TrimSpace(s.Game))
 }

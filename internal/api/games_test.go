@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/cookiejar"
@@ -150,6 +151,94 @@ func TestGames_ListDoneVersusWaiting(t *testing.T) {
 	assert.Equal(t, "done", got.Games[0].State)
 	assert.Len(t, got.Games[0].Campaigns, 1, "a done campaign is still listed")
 	assert.Equal(t, "waiting", got.Games[1].State)
+}
+
+// Games off the Shared list come back as listed when a named list an account
+// mines holds them, with their live state; a list no account mines adds none.
+func TestGames_ListedFromNamedLists(t *testing.T) {
+	g := newGamesEnv(t)
+	ctx := context.Background()
+	ids := g.seed("Rust", "Overwatch", "Valorant")
+	require.NoError(t, g.chosen.Set(ctx, ids[:1]))
+	for _, l := range []struct{ id, game string }{{"gl_a", ids[1]}, {"gl_b", ids[2]}} {
+		require.NoError(t, g.q.CreateGameList(ctx, gen.CreateGameListParams{ID: l.id, Name: l.id}))
+		require.NoError(t, g.q.AddGameListGame(ctx, gen.AddGameListGameParams{ListID: l.id, GameID: l.game}))
+	}
+	_, err := g.q.CreateAccount(ctx, gen.CreateAccountParams{
+		ID: "a1", Platform: "twitch", DisplayName: "alt", Status: "active", FingerprintJson: "{}", Enabled: 1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, g.q.SetAccountList(ctx, gen.SetAccountListParams{ListID: sql.NullString{String: "gl_a", Valid: true}, ID: "a1"}))
+	ow := platform.Campaign{
+		ID: "c1", Platform: "twitch", Game: "Overwatch", Name: "OW Drops", Status: "active",
+		EndsAt: time.Now().Add(24 * time.Hour), Benefits: []platform.DropBenefit{{ID: "b1", RequiredMinutes: 30}},
+	}
+	g.board.Observe(runner.Scan{AccountID: "a1", Platform: "twitch", At: time.Now(),
+		Campaigns: []platform.Campaign{ow},
+		Result:    plan.Result{Queue: []plan.Target{{Campaign: ow, Benefit: ow.Benefits[0]}}},
+	})
+
+	resp, b := g.do("GET", "/api/games", "", nil)
+	require.Equal(t, 200, resp.StatusCode)
+	var got gamesJSON
+	require.NoError(t, json.Unmarshal(b, &got))
+	require.Len(t, got.Games, 1)
+	assert.Equal(t, "Rust", got.Games[0].Name)
+	require.Len(t, got.Listed, 1)
+	assert.Equal(t, "Overwatch", got.Listed[0].Name)
+	assert.Equal(t, 0, got.Listed[0].Priority)
+	assert.Equal(t, "waiting", got.Listed[0].State)
+	assert.Len(t, got.Listed[0].Campaigns, 1)
+}
+
+// A game whose only drops left are repeat days waiting on the daily window
+// reads next_day with the earliest open time, not done.
+func TestGames_ListNextDay(t *testing.T) {
+	g := newGamesEnv(t)
+	ids := g.seed("Rust")
+	require.NoError(t, g.chosen.Set(context.Background(), ids))
+	c := platform.Campaign{
+		ID: "c1", Platform: "twitch", Game: "Rust", Name: "Rust Daily", Status: "active",
+		EndsAt: time.Now().Add(96 * time.Hour), Benefits: []platform.DropBenefit{
+			{ID: "g:day01", RequiredMinutes: 60}, {ID: "g:day02", RequiredMinutes: 60}, {ID: "g:day03", RequiredMinutes: 60},
+		},
+	}
+	opens := time.Now().Add(7 * time.Hour).UTC().Truncate(time.Second)
+	g.board.Observe(runner.Scan{AccountID: "a1", Platform: "twitch", At: time.Now(),
+		Campaigns: []platform.Campaign{c},
+		Result: plan.Result{
+			Claimed: []plan.Target{{Campaign: c, Benefit: c.Benefits[0]}},
+			Blocked: []plan.Blocked{
+				{Target: plan.Target{Campaign: c, Benefit: c.Benefits[1]}, Reason: plan.ReasonCooldown, Until: opens},
+				{Target: plan.Target{Campaign: c, Benefit: c.Benefits[2]}, Reason: plan.ReasonPrecondition},
+			},
+		},
+	})
+
+	resp, b := g.do("GET", "/api/games", "", nil)
+	require.Equal(t, 200, resp.StatusCode)
+	var got gamesJSON
+	require.NoError(t, json.Unmarshal(b, &got))
+	require.Len(t, got.Games, 1)
+	assert.Equal(t, "next_day", got.Games[0].State)
+	require.NotNil(t, got.Games[0].OpensAt)
+	assert.Equal(t, opens.Format(time.RFC3339), *got.Games[0].OpensAt)
+
+	g.s.routesCampaigns(g.s.protected)
+	resp, b = g.do("GET", "/api/campaigns/twitch/c1", "", nil)
+	require.Equal(t, 200, resp.StatusCode)
+	var d campaignDetailJSON
+	require.NoError(t, json.Unmarshal(b, &d))
+	for _, dr := range d.Drops {
+		for _, a := range dr.Accounts {
+			if dr.ID == "g:day02" {
+				require.NotNil(t, a.OpensAt, "the cooldown day carries its open time")
+				assert.Equal(t, opens.Format(time.RFC3339), *a.OpensAt)
+			} else {
+				assert.Nil(t, a.OpensAt, dr.ID)
+			}
+		}
+	}
 }
 
 // A Kick-only game has no Twitch art: its card takes the Kick category image

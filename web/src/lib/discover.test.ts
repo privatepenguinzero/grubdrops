@@ -77,14 +77,30 @@ describe('groupByGame', () => {
 	it('flags chosen games', () => {
 		expect(groups.map((g) => g.added)).toEqual([true, false]);
 	});
+	it('counts named lists as added, apart from Shared', () => {
+		const [apex, rust] = groupByGame(camps, [{ name: 'Apex Legends', slug: 'apex-legends' }], [
+			{ name: 'Alt', games: [{ id: 'g_rust', name: 'Rust' }] },
+			{ name: 'Main', games: [{ id: 'g_ow', name: 'Overwatch' }] }
+		]);
+		expect([apex.added, apex.onShared, apex.lists]).toEqual([true, true, []]);
+		expect([rust.added, rust.onShared, rust.lists]).toEqual([true, false, ['Alt']]);
+		expect(filterGroups([apex, rust], { q: '', platform: 'all', hideAdded: true })).toEqual([]);
+	});
 });
 
 describe('filterGroups', () => {
 	const groups = groupByGame(
 		[
-			camp({ id: 'k1', game: 'Rust', platform: 'kick', name: 'Kick Rust', rewards: [{ name: 'Crate', image_url: '', minutes: 60 }] }),
+			camp({ id: 'k1', game: 'Rust', platform: 'kick', name: 'Kick Rust', rewards: [{ name: 'Crate', image_url: '', minutes: 60, type: 'item' }] }),
 			camp({ id: 't1', game: 'Rust', name: 'Twitch Rust' }),
-			camp({ id: 't2', game: 'Apex Legends' })
+			camp({
+				id: 't2',
+				game: 'Apex Legends',
+				rewards: [
+					{ name: 'Skin', image_url: '', minutes: 30, type: 'item' },
+					{ name: 'Badge', image_url: '', minutes: 60, type: 'badge' }
+				]
+			})
 		],
 		[{ name: 'Apex Legends', slug: 'apex-legends' }]
 	);
@@ -98,6 +114,17 @@ describe('filterGroups', () => {
 		expect(out.map((g) => g.name)).toEqual(['Rust']);
 		expect(out[0].campaigns.map((c) => c.id)).toEqual(['k1']);
 		expect(out[0].platforms).toEqual(['kick']);
+	});
+	it('keeps campaigns with a reward of the chosen type', () => {
+		const badge = filterGroups(groups, { ...all, reward: 'badge' });
+		expect(badge.map((g) => g.name)).toEqual(['Apex Legends']);
+		expect(badge[0].campaigns[0].rewards.map((r) => r.name)).toEqual(['Skin', 'Badge']);
+		const item = filterGroups(groups, { ...all, reward: 'item' });
+		expect(item.map((g) => [g.name, g.campaigns.map((c) => c.id)])).toEqual([
+			['Apex Legends', ['t2']],
+			['Rust', ['k1']]
+		]);
+		expect(filterGroups(groups, { ...all, reward: 'emote' })).toEqual([]);
 	});
 	it('matches game, campaign and reward names', () => {
 		expect(filterGroups(groups, { ...all, q: 'apex' }).map((g) => g.name)).toEqual(['Apex Legends']);
@@ -193,5 +220,25 @@ describe('groupUpcoming', () => {
 		]);
 		expect(groups[1].added).toBe(true);
 		expect(groups[0].platforms).toEqual(['kick', 'twitch']);
+	});
+});
+
+describe('filterGroups hidden', () => {
+	const groups = groupByGame([camp({ id: 'a', game: 'Apex Legends' }), camp({ id: 'r', game: 'Rust' })], []);
+	const f = { q: '', platform: 'all' as const, hideAdded: false };
+
+	it('drops hidden games by group key', () => {
+		const out = filterGroups(groups, { ...f, hidden: new Set(['rust']) });
+		expect(out.map((g) => g.key)).toEqual(['apex-legends']);
+	});
+
+	it('keeps them when showHidden is on', () => {
+		const out = filterGroups(groups, { ...f, hidden: new Set(['rust']), showHidden: true });
+		expect(out.map((g) => g.key)).toEqual(['apex-legends', 'rust']);
+	});
+
+	it('hides a game on every platform', () => {
+		const both = groupByGame([camp({ id: 't', game: 'Rust' }), camp({ id: 'k', game: 'Rust', platform: 'kick' })], []);
+		expect(filterGroups(both, { ...f, hidden: new Set(['rust']) })).toEqual([]);
 	});
 });

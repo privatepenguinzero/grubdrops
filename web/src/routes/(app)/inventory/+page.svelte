@@ -51,7 +51,8 @@
 		not_linked: 'campaign.blocked_link',
 		precondition: 'campaign.blocked_precondition',
 		skipped: 'campaign.blocked_skipped',
-		cooldown: 'campaign.blocked_cooldown'
+		cooldown: 'campaign.blocked_cooldown',
+		no_time: 'campaign.blocked_no_time'
 	} as const;
 
 	/** Why a started drop waits: its block reason, else it is queued. */
@@ -517,7 +518,8 @@
 		background: var(--surface-3);
 		border-radius: 4px;
 		padding: 1px 6px 1px 5px;
-		white-space: nowrap;
+		white-space: normal;
+		overflow-wrap: anywhere;
 		max-width: 100%;
 	}
 	.gone {
@@ -714,6 +716,8 @@
 		align-items: center;
 		gap: 4px;
 		flex-wrap: wrap;
+		min-width: 0;
+		max-width: 100%;
 	}
 	.fgroup > span {
 		font-size: 12px;
@@ -733,6 +737,9 @@
 		border: 1px solid var(--border);
 		border-radius: 999px;
 		padding: 2px 10px;
+		max-width: 100%;
+		text-align: left;
+		overflow-wrap: anywhere;
 	}
 	.chip:hover {
 		color: var(--text);

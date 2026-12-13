@@ -116,6 +116,19 @@ type Config struct {
 	// the backend is a platform.RaidJoiner. Read live; nil = off.
 	// SettingsChanged applies a change to the running watch.
 	FollowRaids func() bool
+	// WatchStreak makes a Twitch Points watch first serve each new
+	// broadcast of a force channel its watch streak (streak.go). Read at
+	// each force pick and recheck; nil = off.
+	WatchStreak func() bool
+	// StreaksOverDrops lets a Twitch drop watch leave for a Points watch
+	// channel Twitch reports owed its watch streak, then come back
+	// (streak.go). Needs WatchStreak on and a platform.StreakReader
+	// backend. Read at each check; nil = off.
+	StreaksOverDrops func() bool
+	// SecondStream makes a Twitch Points watch also watch the next live
+	// Points watch channel (extra.go). Read live; nil = off.
+	// SettingsChanged applies a change to the running watch.
+	SecondStream func() bool
 	// KickDailyReward turns the daily reward claim (daily_reward.go) on when
 	// the backend is a platform.DailyRewardClaimer. Read at each check; nil =
 	// off.
@@ -148,6 +161,7 @@ type Snapshot struct {
 	State                             State
 	Current                           *plan.Target
 	Channel                           string
+	ExtraChannel                      string // the second watch's channel (extra.go), "" = none
 	ViewerCount                       int
 	MinutesWatched                    int
 	StartedAt, LastPollAt, LastScanAt time.Time

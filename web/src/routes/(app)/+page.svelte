@@ -48,7 +48,7 @@
 	const lastScan = $derived(live.games?.last_scan_at ?? o?.status.last_scan_at ?? null);
 	const nextScan = $derived(live.games?.next_scan_at ?? o?.status.next_scan_at ?? null);
 	const pausedIds = $derived(new Set(live.accounts.filter((a) => !a.enabled).map((a) => a.id)));
-	const cards = $derived(gameCards(live.games?.games ?? [], live.runners, pausedIds));
+	const cards = $derived(gameCards(live.games?.games ?? [], live.runners, pausedIds, live.games?.listed));
 	const idle = $derived(notMining(live.accounts, live.runners));
 	const IDLE_KEYS = {
 		idle: 'accounts.status.idle',
@@ -392,6 +392,7 @@
 		font-size: 12px;
 		color: var(--t3);
 		margin-top: 2px;
+		overflow-wrap: anywhere;
 	}
 	a.kpi:hover .label {
 		color: var(--text);

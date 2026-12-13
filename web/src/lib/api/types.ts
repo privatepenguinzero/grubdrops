@@ -113,7 +113,7 @@ export interface Target {
 
 export interface Blocked {
 	target: Target;
-	reason: 'not_linked' | 'precondition' | 'skipped' | 'cooldown';
+	reason: 'not_linked' | 'precondition' | 'skipped' | 'cooldown' | 'no_time';
 }
 
 export interface Runner {
@@ -124,6 +124,8 @@ export interface Runner {
 	state: RunnerState;
 	current: Target | null;
 	channel: string;
+	/** Twitch Points watch: the second channel watched too, '' when none. */
+	extra_channel?: string;
 	viewer_count: number;
 	minutes: number;
 	started_at: string | null;
@@ -135,8 +137,9 @@ export interface Runner {
 	sleep_until?: string | null;
 }
 
-/** paused: only paused accounts have drops of the game left; nothing mines it until one resumes. */
-export type GameState = 'mining' | 'waiting' | 'paused' | 'done' | 'no_campaign';
+/** paused: only paused accounts have drops of the game left; nothing mines it until one resumes.
+ * next_day: every drop left is a repeat day waiting on the platform's daily window. */
+export type GameState = 'mining' | 'waiting' | 'next_day' | 'paused' | 'done' | 'no_campaign';
 
 export interface Campaign {
 	id: string;
@@ -171,6 +174,8 @@ export interface Game {
 	priority: number;
 	box_art_url: string;
 	state: GameState;
+	/** When the next repeat day opens, in state next_day; null when unknown. */
+	opens_at?: string | null;
 	campaigns: Campaign[];
 	needs_link: NeedsLink[];
 	/** Paused accounts with a drop of the game left, in account order. */
@@ -185,14 +190,20 @@ export interface LinkRecheck {
 
 export interface GamesResp {
 	games: Game[];
+	/** Games off the Shared list that a named list some account mines holds, by name; priority 0. */
+	listed?: Game[];
 	last_scan_at: string | null;
 	next_scan_at: string | null;
 }
+
+/** What a reward is; absent when the platform does not say. */
+export type RewardType = 'item' | 'badge' | 'emote';
 
 export interface DiscoverReward {
 	name: string;
 	image_url: string;
 	minutes: number;
+	type?: RewardType;
 }
 
 export interface DiscoverCampaign {
@@ -225,6 +236,13 @@ export interface DiscoverResp {
 	campaigns: DiscoverCampaign[];
 	/** Campaigns not started yet, soonest first. */
 	upcoming?: DiscoverCampaign[];
+	/** Games hidden from Discover, by group key (the game slug), A to Z. */
+	hidden?: HiddenGame[];
+}
+
+export interface HiddenGame {
+	key: string;
+	name: string;
 }
 
 export interface SearchHit {
@@ -270,6 +288,8 @@ export interface DropCell {
 	reason: string;
 	minutes: number;
 	claimed_at: string | null;
+	/** When a cooldown day opens; null when not cooling down or unknown. */
+	opens_at?: string | null;
 	/** The drop is in the account's runner plan, so it can be marked collected. */
 	queued?: boolean;
 }
@@ -325,14 +345,18 @@ export interface Account {
 	needs_login: boolean;
 	/** false: paused, the runner idles. */
 	enabled: boolean;
-	/** true: mines its own game list, not the global one. */
-	own_games: boolean;
-	/** Games on the own list, 0 while own_games is off. */
-	own_game_count: number;
+	/** Named list it mines; null: the Shared list. */
+	list_id: string | null;
+	/** Games it mines: its list minus its skips. */
+	game_count: number;
+	/** Skips that are on its current list. */
+	skip_count: number;
 	/** true: keeps mining through the sleep window. */
 	skip_sleep: boolean;
 	/** off: no Force watch, no points. drops_points: Force watch when no drop is live, bonus claimed while watching. points_only: no drops, Force watch channels only. */
 	points_mode: PointsMode;
+	/** true: a Twitch drop watch may leave for a Points watch channel owed its watch streak, then come back. */
+	streaks_over_drops: boolean;
 	auth: AccountAuth | null;
 }
 
@@ -420,16 +444,23 @@ export interface NeedsLinkGroupRef {
 	campaign_id: string;
 }
 
-/** One game in an account's own list. A game without an id is added by name. */
-export interface AccountGame {
+/** One game on a list. id is empty for a game added by name that the server has not stored yet. */
+export interface ListGame {
 	id: string;
 	name: string;
 }
 
-/** GET/PUT /api/accounts/{id}/games. games is kept while own is off. */
+/** GET/POST/PUT /api/lists: a named game list, games in rank order. */
+export interface GameList {
+	id: string;
+	name: string;
+	games: ListGame[];
+}
+
+/** GET/PUT /api/accounts/{id}/games. list_id null: the Shared list. skip: game ids it does not mine. */
 export interface AccountGames {
-	own: boolean;
-	games: AccountGame[];
+	list_id: string | null;
+	skip: string[];
 }
 
 export interface Settings {
@@ -453,6 +484,10 @@ export interface Settings {
 	preempt: boolean;
 	/** Twitch: join a raid from the watched channel. Off by default. */
 	follow_raids: boolean;
+	/** Twitch: watch each new Points watch broadcast for its watch streak first. Off by default. */
+	watch_streak: boolean;
+	/** Twitch: a Points watch also watches the next live Points watch channel. Off by default. */
+	second_stream: boolean;
 	/** Experimental: Kick accounts claim their daily reward. Off by default. */
 	kick_daily_reward: boolean;
 	/** Experimental: TV-login Twitch accounts also mine the Android catalog. Off by default. */
@@ -490,6 +525,8 @@ export interface SleepWindow {
 	enabled: boolean;
 	start: string;
 	end: string;
+	/** How far each account's start and end shift each night, in minutes; 0 keeps the set times. Older fixtures leave it out. */
+	jitter_min?: number;
 }
 
 export interface SettingsPatch {
@@ -503,6 +540,8 @@ export interface SettingsPatch {
 	scan_interval_min?: number;
 	preempt?: boolean;
 	follow_raids?: boolean;
+	watch_streak?: boolean;
+	second_stream?: boolean;
 	kick_daily_reward?: boolean;
 	exp_share_catalog?: boolean;
 	proxy_enabled?: boolean;

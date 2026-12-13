@@ -4,6 +4,110 @@ All notable changes to GrubDrops.
 
 ## [Unreleased]
 
+## [2.5.2] — 2026-12-13
+
+### Added
+
+- **Filter Discover by reward type (#116).** A Reward row on Discover keeps campaigns with at least one in-game item, badge or emote. Twitch says what each reward is; Kick drops count as in-game items. `GET /api/discover` sends each reward's `type` (`item`, `badge` or `emote`; left out when Twitch doesn't say).
+
+## [2.5.1] — 2026-12-11
+
+### Added
+
+- **Remove games from the Games List view (#113).** Each row has the same × Remove as Cards view, with the same Remove / Cancel confirm, so a long list no longer needs a switch to Cards to drop a game.
+- **Sponsor button on GitHub.** The repo's Sponsor button links to [ko-fi.com/ttik3r](https://ko-fi.com/ttik3r), for anyone who wants to tip.
+
+### Fixed
+
+- **Drops that can't finish before their campaign ends are skipped (#114).** The planner compares each drop's minutes left with the time left before the campaign ends, in both Priority order and Ending soonest. A drop that can't make it reads "Ends too soon" and mining moves on to the next drop or game. Earlier drops of the same campaign that still fit keep mining.
+- **Home shows games from named lists (#115).** A game only on a named list now gets a card under Active games while an account mines it, waits for it or has it queued. Before, it showed only in Up next. `GET /api/games` lists these games under `listed`.
+- **Discover counts named lists (#115).** "Hide added" also hides games that are only on a named list, and such a game's card says which lists it is on.
+- **Account names fit in the Games Lists rail (#115).** On desktop the rail is wider and each account's list dropdown and "Skip games…" sit on their own line, so names no longer cut off and "Skip games…" no longer wraps.
+- **Kick drops no longer skipped before Kick counts them (#117).** Kick lists a drop in its progress only once it has watch time, so a drop it hadn't credited within about 6 minutes was skipped as "never showed up", and the skip stuck, since nothing watched it again. A Kick drop with no progress yet now counts as stalled: after 5 minutes the account moves to another channel, the same as a drop whose minutes stop advancing, and it never skips the drop.
+- **Drops list shortest first (#118).** Discover and a campaign's side panel list each campaign's drops by watch time, shortest first, with drops that need no watch time last, instead of the order the platform sent them in. Daily reward chests keep their day order.
+- **Inventory In progress follows the queue (#119).** Each account lists the drop it mines, then its Up next drops in the order it will watch them, then blocked drops, so games stay together and "Up next" means what's next. Before, drops were sorted by percent across all games. Accounts keep their order, mining ones first, instead of moving whenever a percent changed.
+- **Link previews show the current project.** The image GitHub, Discord and social sites show for the repo and the landing page has the grubdrops/grubdrops address and today's stack (SvelteKit web UI), instead of the old repo address, HTMX, MIT and a competitor name. The landing page points `og:image` at a full URL, since link previews ignore relative ones.
+- **Security: SvelteKit 3.1.1.** The web UI builds with SvelteKit 3.1.1, which fixes four advisories in 3.1.0 (GHSA-3r8g-jcqq-3p5j, GHSA-6cf5-gc4q-fm3x, GHSA-m9j8-jcmv-hp69, GHSA-rqp5-r3wg-vg35).
+
+### Changed
+
+- **Docker client moved to `github.com/moby/moby/client`.** The sidecar controller drops the retired `github.com/docker/docker` module, which has no fix for GHSA-6m9p-4h64-m6vh. An image pull now fails with the daemon's error instead of passing silently when the registry reports one mid-pull.
+- **Landing page deploys reliably.** The Pages workflow uploads the site in one job and deploys it in the next. Before, about one deploy in ten failed with "No artifacts named github-pages", and re-running it failed again on a duplicate artifact. A newer push now waits for a running deploy instead of cancelling it.
+- **Games cards show up to 5 campaigns.** A game with more lists the first 5 and a "+N more" toggle for the rest, so a game like Rust with a dozen campaigns no longer grows a tall card that crops its box art. A card with one or no campaign shows the whole 3:4 box art.
+- **New README.** Shorter, with the features up to date (named lists, Hide on Discover, points modes, Twitch extras), new screenshots including the Points page, and a Support section with Ko-fi. Every variable, the master key and the SSO setup moved to [docs/configuration.md](configuration.md). The Spanish and Chinese READMEs match, each with its own configuration page.
+- **README screenshots redone.** Dark theme, one screen per page (1440×900), and real Twitch and Kick campaigns, rewards and streamers instead of made-up ones.
+
+## [2.5.0] — 2026-12-06
+
+### Added
+
+- **Named game lists with per-account skips (#105).** The Games page Lists rail replaces the own-list switch. Next to the Shared list you can make named lists ("+ New list"), and each account picks the list it mines from a dropdown. "Skip games…" on an account unticks games of its list for that account only, so an account can mine the Shared list minus one or two games and still get every game added to the Shared list later. Changing a list changes it for every account on it. The list editor has Copy Shared list, Copy from another list, Clear all, a "Save to apply" note after a copy, the game count on Save, and Delete list (its accounts go back to the Shared list). Its search takes a game name or a Twitch/Kick category link, like the main search. While a list editor or Skip games is open, that list's or account's row in the rail shows the unsaved count. The add-a-game search on Games has an arrow next to Add that adds the game, or a category link, to the Shared list, named lists, or several at once. Settings → account Mining has the same list picker and Skip games. Existing own lists turn into named lists named after their account, so every account keeps mining the same games. API: `/api/lists`, `GET /api/games/resolve?link=` (a category link's game, added to no list), `PUT /api/accounts/{id}/games` now takes `{list_id, skip}`, and accounts report `list_id`, `game_count` and `skip_count` in place of `own_games` and `own_game_count`.
+- **Streaks over drops (#106).** A new per-account switch in a Twitch account's Points section, shown in Drops + points mode (off by default). With Watch streaks on, a drop watch leaves for a few minutes when a Points watch channel is live and Twitch reports its watch streak still owed on this stream, then goes back to the drop. It checks at most every 5 minutes, walks the Points watch list in order, and leaves at most once per stream. The streak watch ends when Twitch confirms the streak, when Twitch's streak list shows it earned, after 7 minutes, or when the stream ends. A drop going live does not end it early. A drop watch already on that channel stays, since it earns the streak too. A Mine now pin keeps the drop. Migration 0035 adds the `streaks_over_drops` column; accounts in `GET /api/accounts` gain `streaks_over_drops`; new `PUT /api/accounts/{id}/streaks-over-drops` takes `{streaks_over_drops}`.
+- **Watch streaks read Twitch's real streak state (#106).** With Watch streaks on, a Twitch account reads its watch streaks from Twitch (`BatchGetWatchStreaks`) at most once every 5 minutes, when a decision needs them. A channel Twitch lists is a streak candidate only while its streak is owed on the current stream, so a channel whose streak was already earned this stream is no longer watched for 7 minutes. A channel Twitch does not list, or a failed read, falls back to the 7-minute timer as before.
+- **Add a game from Discover to a named list (#105).** With named lists, a game's Add button in Discover gets a caret like the Games search. Add still goes to the Shared list. The caret opens the list picker, so a game can go to Shared and any named lists in one step, or to a named list when it is already on Shared. Without named lists Discover looks as before.
+
+### Changed
+
+- **A streak watch ends when Twitch confirms the streak (#106).** The account's PubSub socket now listens to `community-points-user-v1`. When Twitch awards the watch streak points, the streak watch ends at once and goes back to the list order or to the drop it left, instead of waiting out the 7 minutes. A second-channel watch confirmed this way counts as served too. 7 minutes stays the upper bound.
+- **Dependencies (#111).** age 1.4.0, goose 3.30.2, x/crypto 0.59.0, x/net 0.63.0 and the modernc SQLite driver 1.64.0. Sessions encrypted with the previous age version still decrypt.
+
+### Fixed
+
+- **Add-account buttons no longer run past the card.** The login method buttons (Android login, TV code, Import from TwitchDropsMiner) and other button rows in Settings now wrap at any width, not only on phones.
+- **The Kick cookies.txt box is full size in Settings.** In the Add an account dialog it showed one line with the cursor against its top edge. It now shows five lines with padding.
+- **The Kick cookies.txt hint links to kick.com.** It opens in a new tab, next to Get cookies.txt.
+- **The Kick tile in Add an account no longer has a gap.** Its "cookies.txt from your browser" line sits right under the name, lined up with the Twitch tile.
+- **Long names and translated labels no longer overflow.** Fixed on Home (Up next, game cards), Games (lists, skip and list dialogs), Claims, Points, Settings (labels, section heads, account rows, Updates, Health filters), the top bar (a long custom version label is cut short) and its phone toast, the version popover and the notification tabs.
+
+## [2.4.2] — 2026-11-28
+
+### Added
+
+- **Hide games from Discover (#102).** Each game card on Discover has a Hide button, on the Live and Upcoming tabs. A hidden game is saved on the server (KV keys `discover_hidden:<slug>`), so it stays hidden after a restart and on every device, and it is hidden on Twitch and Kick alike. A "Show hidden (N)" switch brings hidden games back, dimmed, each with an Unhide button. `GET /api/discover` gains `hidden`; new `POST /api/discover/hide` and `/api/discover/unhide` take `{key, name}`.
+
+## [2.4.1] — 2026-11-24
+
+### Added
+
+- **Set how far the sleep window shifts (#100).** Settings → Engine → Sleep window has a "Shift by up to" menu: Off (exact times), 10, 20, 30 or 45 min, or 1 h, 90 min or 2 h. The default is 20 min, as before. The shift is capped at a third of the awake time between two windows, so an account always wakes each day. `GET/PUT /api/settings` gain `sleep.jitter_min` (0 to 120), stored as the KV key `settings:sleep_jitter_min`.
+
+### Changed
+
+- **Each account's sleep window now shifts on its own (#100).** The nightly shift used to depend on the date alone, so every account on every install started and stopped at the same moment. It now also depends on a random seed made once per install (KV key `settings:sleep_seed`) and on the account, so accounts stop and wake at different times. Home and the header still show the earliest wake.
+- **GrubDrops is now licensed under the GNU AGPL v3.0.** It stays open source. Anyone who shares a modified GrubDrops, or runs one as a service for others, must publish their full source under the same license. Versions up to v2.4.0 remain under MIT; that notice is kept in `LICENSE.MIT`.
+
+## [2.4.0] — 2026-11-20
+
+### Added
+
+- **Watch streaks (#92).** A new Engine switch, Watch streaks (Twitch only, off by default). When a Points watch channel starts a new stream, an idle account watches it for 7 minutes first, ahead of the list order, to keep its watch streak, then goes back to the order. A streak watch keeps its channel until it is served, unless the stream ends. A drop still comes first. `GET/PUT /api/settings` gain `watch_streak`.
+- **Second channel (#92).** A new Engine switch, Second channel (Twitch only, off by default). Twitch credits channel points on two channels at once, so a Points watch also watches the next live Points watch channel after its own: it sends that channel's minute-watched beacon every tick, claims its bonus when points are on, and moves to another live channel or stops when it ends. Drop watches keep one channel, since drops credit one. With Watch streaks on, a second watch that lasts 7 minutes serves its broadcast's streak too, so the Points watch does not switch to it for one. The Points page and Home show the second channel as watched; runners in `GET /api/runners` gain `extra_channel`. `GET/PUT /api/settings` gain `second_stream`. Based on the multi-stream idea from #82.
+- **Kick channel points balances.** The Points page and Home's Points watch card now show a Kick account's balance on each of its Points watch channels, read hourly like Twitch's from the endpoint Kick's player uses (`/api/v2/channels/{slug}/points`). Kick has no bonus to claim: its balance seems to grow with watch time. In our tests an hour of watch on a channel left the balance unchanged until the account had sent one chat message there; after that, GrubDrops watch raised it, from 70 to 830 over one night and from 5860 to 6160 over three hours on another channel. `kick-probe <account> points <slug>…` dumps the raw read.
+- **Kick accounts get the points mode picker.** Drops only, Drops + points or Points only, like Twitch, so a Kick account can put its Points watch channels first or skip them. Migration 0033 moves Kick accounts at the old `off` default to `drops_points` and new Kick accounts start on it, so nothing changes until a mode is picked. Watch streaks and the second channel stay Twitch only.
+- **Remove a game from the Games search.** A game you already have now shows a Remove button in the Games search results instead of a greyed-out "Added". Click it, confirm, and the game leaves your list without scrolling to it.
+
+### Changed
+
+- **The daily summary lists the day in detail on Telegram and Discord.** Next to the one-line count, it now shows each account's watch time with a platform mark and the drops claimed that day, grouped by game, with bold headings and bullet lists. This means the message now includes your account names and the drops each one claimed, so think twice before sending the summary to a shared channel. Long lists are capped per game and kept within each service's message limits, and the labels follow the UI language. The in-app feed keeps the one-line message.
+- **A drop watch prefers your Points watch channels.** When a Points watch channel is among the channels a campaign counts on, the account watches it instead of the busiest one, in Points watch order, so one watch earns the drop and that channel's points and streak. Other channels keep the viewer-count order.
+- **Open campaigns also offer your live Points watch channels.** A campaign with no channel list counts on any participating channel of its game, but only the busiest ones were tried, so a smaller favourite never came up. A live Points watch channel streaming the campaign's game is now added too, and goes first. One that does not take part shows no progress and is rotated out by the usual freeze check. Restricted campaigns are unchanged.
+- **A drop watch on a Points watch channel shows as watching it.** The Points page and Home's Points watch card listed such a channel as "Live · unwatched" while an account was on it for a drop. A drop watch now counts as watching it, like a Points watch.
+- **Dependencies.** The images build on Go 1.27 and Node 26, and the Go and web dependencies are updated, among them goose 3.30 and the modernc SQLite driver 1.62.
+
+### Fixed
+
+- **A game added under its Kick name finds its Twitch name when Kick adds an abbreviation.** Kick calls it "Grand Theft Auto VI (GTA)", Twitch "Grand Theft Auto VI", so the game matched no Twitch campaign or reward group. The Twitch name lookup now also tries the name without a trailing " (...)".
+- **Up next shows the box art of a game added from Kick on its Twitch rows too.** Inventory's Up next looked the art up by the game's own name, so a Twitch row naming the game the Twitch way ("Grand Theft Auto VI" for "Grand Theft Auto VI (GTA)") showed none. It now matches the Twitch name too, ignoring case.
+- **Kick watch mode Chrome and the auto fallback work with the default compose.** Both needed an always-on sidecar (`GRUB_BROWSER_URL`), which the default compose leaves empty, so they logged "no sidecar client configured" and fell back to the WebSocket watch although the miner creates a sidecar per account over the docker socket. Auto-created sidecars are now enough.
+- **Twitch discovery also searches a game under its Twitch name.** A game whose Twitch name differs from its own name is now looked up under both in the Twitch directory and in reward groups, so the GTAVI Daily Chest is found for a game added from Kick.
+- **A Twitch drop claimed from the inventory keeps its image.** Drops claimed by the ready-drop check or the inventory sweep, for example one finished while another drop was being mined, were logged without an image, so Inventory's Claimed list showed a blank tile although the campaign drawer had it. The inventory read now takes the image from the drop's benefit, as the dashboard does.
+
+## [2.3.6] — 2026-11-19
+
+### Fixed
+
+- **Daily reward days no longer read as finished.** After a day was granted, the game card said "All drops claimed or skipped." while the next days waited on Twitch's window, and the drop panel said "Done for today". The game now shows "Next day" with a countdown ("Next day opens in 2h 10m."), and each waiting day counts down to its own account's window ("Opens in 2h 10m"). The games API gains the `next_day` state and `opens_at`; campaign drop cells gain `opens_at`.
+
 ## [2.3.5] — 2026-11-18
 
 ### Added

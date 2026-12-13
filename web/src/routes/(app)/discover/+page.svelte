@@ -2,9 +2,12 @@
 	import { untrack } from 'svelte';
 	import { replaceState } from '$app/navigation';
 	import { api } from '$lib/app';
-	import type { DiscoverCampaign, DiscoverResp, Platform } from '$lib/api/types';
+	import type { DiscoverCampaign, DiscoverResp, HiddenGame, Platform, RewardType } from '$lib/api/types';
+	import { addToLists } from '$lib/add-to-lists';
+	import AddToLists from '$lib/components/AddToLists.svelte';
 	import BoxArt from '$lib/components/BoxArt.svelte';
 	import Icon from '$lib/components/Icon.svelte';
+	import NewPill from '$lib/components/NewPill.svelte';
 	import PageHead from '$lib/components/PageHead.svelte';
 	import PlatformMark from '$lib/components/PlatformMark.svelte';
 	import { refreshLabel } from '$lib/cooldown';
@@ -29,10 +32,16 @@
 	let failed = $state(false);
 	let q = $state('');
 	let platform = $state<'all' | Platform>('all');
+	let reward = $state<'all' | RewardType>('all');
 	let hideAdded = $state(true);
 	let sort = $state<DiscoverSort>('name');
 	let adding = $state<string | null>(null);
 	let addFailed = $state<string | null>(null);
+	// The last add's outcome, shown on the game's card.
+	let addedMsg = $state<{ name: string; text: string } | null>(null);
+	let listFailed = $state<{ name: string; text: string } | null>(null);
+	let showHidden = $state(false);
+	let hideFailed = $state<string | null>(null);
 
 	// The tab rides the URL hash, so a reload or a shared link keeps it.
 	type Tab = 'live' | 'upcoming';
@@ -44,10 +53,12 @@
 
 	const chosen = $derived(live.games?.games ?? []);
 	const split = $derived(splitByStart(data?.campaigns ?? [], data?.upcoming ?? [], now));
-	const liveGroups = $derived(groupByGame(split.live, chosen));
-	const upGroups = $derived(groupUpcoming(split.upcoming, chosen));
+	const liveGroups = $derived(groupByGame(split.live, chosen, live.lists));
+	const upGroups = $derived(groupUpcoming(split.upcoming, chosen, live.lists));
 	const groups = $derived(tab === 'upcoming' ? upGroups : liveGroups);
-	const filtered = $derived(filterGroups(groups, { q, platform, hideAdded }));
+	const hidden = $derived(data?.hidden ?? []);
+	const hiddenKeys = $derived(new Set(hidden.map((h) => h.key)));
+	const filtered = $derived(filterGroups(groups, { q, platform, reward, hideAdded, hidden: hiddenKeys, showHidden }));
 	const shown = $derived(tab === 'upcoming' ? filtered : sortGroups(filtered, sort));
 	const head = $derived(
 		data ? (tab === 'upcoming' ? tn('discover.head_upcoming', upGroups.length) : tn('discover.head', liveGroups.length)) : undefined
@@ -89,13 +100,24 @@
 	});
 	const refreshText = $derived(t(refreshLabel(refresh.busy, refresh.done, 'discover.refresh')));
 
-	async function add(name: string): Promise<void> {
+	/** Adds a game to Shared and each named list in ids; true when something took it. */
+	async function add(name: string, ids: string[]): Promise<boolean> {
 		adding = name;
 		addFailed = null;
+		addedMsg = null;
+		listFailed = null;
+		let ok = false;
 		try {
-			await api.addGame(name);
+			const r = await addToLists(api, live.lists, { id: '', name }, ids);
+			const done = [...(r.shared ? [t('games.shared_short')] : []), ...r.done];
+			ok = done.length > 0;
+			if (ok) addedMsg = { name, text: t('games.added_to', { game: r.game.name, lists: done.join(', ') }) };
+			if (r.missed.length > 0) listFailed = { name, text: t('games.add_to_failed', { lists: r.missed.join(', ') }) };
+			if (r.dupe !== null) addedMsg = { name, text: t('games.already', { n: r.dupe }) };
+			if (r.failed || r.linkErr !== null) addFailed = name;
+			if (r.done.length + r.missed.length > 0) live.lists = await api.lists();
 		} catch {
-			addFailed = name;
+			/* the lists event refetches */
 		} finally {
 			adding = null;
 		}
@@ -103,6 +125,24 @@
 			live.games = await api.games();
 		} catch {
 			/* the games event refetches */
+		}
+		return ok;
+	}
+
+	/** Hides or shows a game. The list updates at once and rolls back on failure. */
+	async function setHidden(g: HiddenGame, hide: boolean): Promise<void> {
+		if (!data) return;
+		const before = data.hidden ?? [];
+		hideFailed = null;
+		data.hidden = hide
+			? [...before.filter((h) => h.key !== g.key), g].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+			: before.filter((h) => h.key !== g.key);
+		if (!hide && data.hidden.length === 0) showHidden = false;
+		try {
+			await api.setDiscoverHidden(g, hide);
+		} catch {
+			if (data) data.hidden = before;
+			hideFailed = g.key;
 		}
 	}
 
@@ -199,6 +239,12 @@
 					>
 				{/each}
 			</div>
+			<div class="fgroup" role="group" aria-label={t('discover.filter_reward')}>
+				<span>{t('discover.filter_reward')}<NewPill since="2.5" /></span>
+				{#each [['all', 'discover.all'], ['item', 'discover.reward_item'], ['badge', 'discover.reward_badge'], ['emote', 'discover.reward_emote']] as const as [r, key] (r)}
+					<button type="button" class="chip" class:on={reward === r} aria-pressed={reward === r} onclick={() => (reward = r)}>{t(key)}</button>
+				{/each}
+			</div>
 			{#if tab === 'live'}
 				<div class="fgroup" role="group" aria-label={t('discover.sort')}>
 					<span>{t('discover.sort')}</span>
@@ -211,6 +257,12 @@
 				<input type="checkbox" bind:checked={hideAdded} />
 				<span>{t('discover.hide_added')}</span>
 			</label>
+			{#if hidden.length > 0}
+				<label class="toggle">
+					<input type="checkbox" bind:checked={showHidden} />
+					<span>{t('discover.show_hidden', { n: hidden.length })}</span>
+				</label>
+			{/if}
 		</div>
 
 		{#if shown.length === 0}
@@ -220,20 +272,41 @@
 		{/if}
 		<div class="list">
 			{#each shown as g (g.key)}
-				<article class="game">
+				{@const isHidden = hiddenKeys.has(g.key)}
+				<article class="game" class:hidden={isHidden}>
 					<div class="artw"><BoxArt src={g.box_art_url || null} name={g.name} size="lg" /></div>
 					<div class="body">
 						<div class="status">
 							<h3 class="gname">{g.name}</h3>
 							<span class="pfs">{#each g.platforms as p (`${g.key}:${p}`)}<PlatformMark platform={p} size="sm" />{/each}</span>
-							<button
-								type="button"
-								class="add-btn"
-								disabled={g.added || adding !== null}
-								onclick={() => add(g.name)}>{g.added ? t('discover.added') : t('discover.add')}</button
-							>
+							<span class="add-slot">
+								<AddToLists
+									game={{ id: '', name: g.name }}
+									onShared={g.onShared}
+									label={g.onShared ? t('discover.added') : t('discover.add')}
+									disabled={adding !== null}
+									onadd={(ids) => add(g.name, ids)}
+								/>
+							</span>
+							{#if isHidden}
+								<button type="button" class="hide-btn" onclick={() => setHidden(g, false)}
+									><Icon name="eye" size={14} />{t('discover.unhide')}</button
+								>
+							{:else}
+								<button
+									type="button"
+									class="hide-btn"
+									title={t('discover.hide_title', { game: g.name })}
+									aria-label={t('discover.hide_title', { game: g.name })}
+									onclick={() => setHidden(g, true)}><Icon name="eye-off" size={14} />{t('discover.hide')}</button
+								>
+							{/if}
 						</div>
+						{#if g.lists.length > 0}<p class="on">{t('games.on_where', { where: g.lists.join(', ') })}</p>{/if}
+						{#if addedMsg?.name === g.name}<p class="ok" role="status">{addedMsg.text}</p>{/if}
+						{#if listFailed?.name === g.name}<p class="err" role="alert">{listFailed.text}</p>{/if}
 						{#if addFailed === g.name}<p class="err" role="alert">{t('discover.add_failed', { game: g.name })}</p>{/if}
+						{#if hideFailed === g.key}<p class="err" role="alert">{t('discover.hidden_failed', { game: g.name })}</p>{/if}
 						<ul class="camps">
 							{#each g.campaigns as c (`${c.platform}/${c.id}`)}
 								{@const href = linkHref(c.link_url)}
@@ -321,7 +394,6 @@
 	.btn:focus-visible,
 	.seg button:focus-visible,
 	.chip:focus-visible,
-	.add-btn:focus-visible,
 	.search:focus-visible {
 		outline: 2px solid var(--accent);
 		outline-offset: 2px;
@@ -453,7 +525,6 @@
 		border: 1px solid var(--border-soft);
 		border-radius: 10px;
 		background: var(--surface);
-		overflow: hidden;
 	}
 	.game + .game {
 		margin-top: 10px;
@@ -461,6 +532,7 @@
 	.artw {
 		position: relative;
 		overflow: hidden;
+		border-radius: 9px 0 0 9px;
 		display: grid;
 		min-height: 112px;
 	}
@@ -494,27 +566,47 @@
 		display: inline-flex;
 		gap: 4px;
 	}
-	.add-btn {
+	.add-slot {
 		margin-left: auto;
+		display: inline-flex;
+		align-items: center;
+	}
+	.ok {
+		margin: 0;
+		font-size: 12px;
+		color: var(--green);
+	}
+	.on {
+		margin: 0;
+		font-size: 12px;
+		color: var(--t3);
+	}
+	.hide-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
 		font-size: 12.5px;
 		font-weight: 500;
-		padding: 4px 10px;
+		padding: 4px 8px;
 		border-radius: 6px;
-		border: 1px solid var(--border);
-		background: var(--surface);
-		color: var(--text);
+		border: 1px solid transparent;
+		background: none;
+		color: var(--t3);
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.add-btn:hover:not(:disabled) {
-		border-color: var(--accent);
-		color: var(--accent);
+	.hide-btn:hover {
+		color: var(--text);
+		border-color: var(--border);
 	}
-	.add-btn:disabled {
-		color: var(--t2);
-		background: none;
-		border-color: transparent;
-		cursor: default;
+	.hide-btn:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+	.game.hidden .artw,
+	.game.hidden .gname,
+	.game.hidden .camps {
+		opacity: 0.5;
 	}
 	.camps,
 	.rewards {
